@@ -2690,10 +2690,160 @@ async fn metrics_text_format_parses() {
                 "metric line has unbalanced braces: {line:?}"
             );
         }
+        let value = value_part
+            .parse::<f64>()
+            .unwrap_or_else(|_| panic!("non-numeric value in: {line:?}"));
         assert!(
-            value_part.parse::<i64>().map(|v| v >= 0).unwrap_or(false),
-            "non-numeric value in: {line:?}"
+            value.is_finite() && value >= 0.0,
+            "invalid metric value: {line:?}"
         );
+    }
+    let _ = srv.shutdown.send(());
+}
+
+type Sample = (String, Vec<(String, String)>, f64);
+
+fn parse_exposition(body: &str) -> Vec<Sample> {
+    let mut rows = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (head, value) = line
+            .split_once(' ')
+            .unwrap_or_else(|| panic!("metric line has no value: {line:?}"));
+        let value: f64 = value
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("non-numeric metric value: {line:?}"));
+        assert!(
+            value.is_finite() && value >= 0.0,
+            "invalid metric value: {line:?}"
+        );
+        let (name, labels) = if let Some((name, rest)) = head.split_once('{') {
+            assert!(rest.ends_with('}'), "unbalanced labels: {line:?}");
+            let labels = rest[..rest.len() - 1]
+                .split(',')
+                .filter(|pair| !pair.is_empty())
+                .map(|pair| {
+                    let (key, value) = pair
+                        .split_once('=')
+                        .unwrap_or_else(|| panic!("invalid label: {line:?}"));
+                    assert!(
+                        value.starts_with('"') && value.ends_with('"'),
+                        "unquoted label value: {line:?}"
+                    );
+                    (key.to_owned(), value[1..value.len() - 1].to_owned())
+                })
+                .collect();
+            (name.to_owned(), labels)
+        } else {
+            (head.to_owned(), Vec::new())
+        };
+        assert!(
+            name.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+            "invalid metric name: {line:?}"
+        );
+        rows.push((name, labels, value));
+    }
+    rows
+}
+
+#[tokio::test]
+async fn node_resource_gauges_have_fixed_node_labels() {
+    let srv = start_server().await;
+    let heartbeat = json!({
+        "node": "node-a",
+        "harness": "busy",
+        "providers": [],
+        "host": {
+            "load1": 0.5,
+            "load5": 0.25,
+            "load15": 0.125,
+            "mem_total_kb": 8192,
+            "mem_available_kb": 4096,
+            "swap_used_kb": 0,
+            "disk_free_bytes": 250,
+            "disk_total_bytes": 1000,
+            "uptime_secs": 10
+        },
+        "disk_free_pct": 9,
+        "jobs": [
+            {
+                "job_id": JobId::new().to_string(),
+                "pgid": 42,
+                "output_idle_secs": 400,
+                "cpu_idle_secs": 350,
+                "stuck": true,
+                "processes": []
+            },
+            {
+                "job_id": JobId::new().to_string(),
+                "pgid": 43,
+                "output_idle_secs": 1,
+                "cpu_idle_secs": 1,
+                "stuck": false,
+                "processes": []
+            }
+        ]
+    });
+    let poll_body = json!({"heartbeat": heartbeat, "wait_secs": 0}).to_string();
+    let req = format!(
+        "POST /v1/agent/poll HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {AGENT_A_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        poll_body.len(), poll_body
+    );
+    let r = raw_request(srv.addr, &req).await;
+    assert_eq!(status(&r), 204, "{r}");
+
+    let r = raw_request(srv.addr, &format!("GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {OP_TOKEN}\r\n\r\n")).await;
+    assert_eq!(status(&r), 200, "{r}");
+    assert_eq!(
+        header_value(&r, "content-type"),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let body = body_str(&r);
+    let rows = parse_exposition(body);
+
+    let names = [
+        "lu_node_load1",
+        "lu_node_mem_available_kb",
+        "lu_node_mem_total_kb",
+        "lu_node_stuck",
+        "lu_node_disk_free_percent",
+        "lu_node_disk_free_pct",
+    ];
+    let mut values = std::collections::BTreeMap::new();
+    for (name, labels, value) in &rows {
+        if names.contains(&name.as_str()) {
+            assert_eq!(
+                labels.as_slice(),
+                &[("node".to_owned(), "node-a".to_owned())],
+                "fixed node label expected on {name}: {body}"
+            );
+            values.insert((name.clone(), labels.clone()), *value);
+        }
+    }
+    for name in names {
+        assert!(
+            body.lines()
+                .any(|line| line == format!("# TYPE {name} gauge")),
+            "missing gauge type for {name}: {body}"
+        );
+        let value = values[&(
+            name.to_owned(),
+            vec![("node".to_owned(), "node-a".to_owned())],
+        )];
+        let expected = match name {
+            "lu_node_load1" => 0.5,
+            "lu_node_mem_available_kb" => 4096.0,
+            "lu_node_mem_total_kb" => 8192.0,
+            "lu_node_stuck" => 1.0,
+            "lu_node_disk_free_percent" => 25.0,
+            _ => 9.0,
+        };
+        assert_eq!(value, expected, "wrong value for {name}: {body}");
     }
     let _ = srv.shutdown.send(());
 }
