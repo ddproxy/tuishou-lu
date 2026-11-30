@@ -207,7 +207,10 @@ fn stdout_sink() -> (StdoutSink, std::thread::JoinHandle<()>) {
 mod tests {
     use super::*;
     use crate::mock::{job_id, job_json, start, Reply, TestServer, TOKEN};
+    use clap::{Args, Command};
+    use lu_proto::JobSpec;
     use serde_json::{json, Value};
+    use std::collections::HashSet;
     use std::fs;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -569,7 +572,8 @@ mod tests {
                 &tool["inputSchema"]["properties"]
             };
             for key in [
-                "require",
+                "requires",
+                "tolerates",
                 "fallbacks",
                 "after_keys",
                 "collect",
@@ -589,10 +593,19 @@ mod tests {
                 "min_diff_bytes",
                 "max_diff_bytes",
                 "expect_mode",
+                "allow_empty",
+                "allow_spawn",
+                "spawn_inherit",
+                "spawn_repos",
+                "workspace",
+                "cache_dirs",
             ] {
                 assert!(props.get(key).is_some(), "{name} is missing {key}");
             }
-            assert_eq!(props["require"]["maxItems"], 8);
+            assert_eq!(props["requires"]["maxItems"], 8);
+            assert_eq!(props["tolerates"]["maxItems"], 8);
+            assert_eq!(props["spawn_repos"]["maxItems"], 16);
+            assert_eq!(props["cache_dirs"]["maxItems"], 16);
             assert_eq!(props["fallbacks"]["maxItems"], 4);
             assert_eq!(props["after_keys"]["maxItems"], 16);
             assert_eq!(props["timeout"]["minimum"], 1);
@@ -619,6 +632,86 @@ mod tests {
                 assert!(props["timeout_secs"].get("default").is_none());
             }
             assert!(props["timeout"].get("default").is_none());
+        }
+    }
+
+    #[test]
+    fn write_tool_schemas_come_from_the_spec_input_table() {
+        let tools = super::tools::list();
+        for name in ["lu_submit", "lu_submit_many", "lu_retry"] {
+            let tool = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap();
+            let props = if name == "lu_submit_many" {
+                &tool["inputSchema"]["properties"]["jobs"]["items"]["properties"]
+            } else {
+                &tool["inputSchema"]["properties"]
+            };
+            for input in JobSpec::INPUTS {
+                if name == "lu_retry" && matches!(input.name, "repo" | "ref" | "task") {
+                    continue;
+                }
+                let property = props
+                    .get(input.name)
+                    .unwrap_or_else(|| panic!("{name} is missing {}", input.name));
+                let kind = match input.kind {
+                    lu_proto::SpecInputKind::String => "string",
+                    lu_proto::SpecInputKind::Boolean => "boolean",
+                    lu_proto::SpecInputKind::Integer => "integer",
+                    lu_proto::SpecInputKind::Strings | lu_proto::SpecInputKind::Choices => "array",
+                };
+                assert_eq!(property["type"], kind, "{name}.{}", input.name);
+                assert_eq!(
+                    property["description"], input.description,
+                    "{name}.{}",
+                    input.name
+                );
+                if let Some(min) = input.min {
+                    let key = if kind == "array" {
+                        "minItems"
+                    } else {
+                        "minimum"
+                    };
+                    assert_eq!(property[key], min, "{name}.{}", input.name);
+                }
+                if let Some(max) = input.max {
+                    let key = if kind == "array" {
+                        "maxItems"
+                    } else {
+                        "maximum"
+                    };
+                    assert_eq!(property[key], max, "{name}.{}", input.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cli_submit_flags_cover_the_spec_input_table() {
+        let command = crate::operator::SubmitArgs::augment_args(Command::new("submit"));
+        let flags = command
+            .get_arguments()
+            .filter_map(|arg| arg.get_long())
+            .collect::<HashSet<_>>();
+        for input in JobSpec::INPUTS {
+            let flag = match input.name {
+                "fallbacks" => "fallback",
+                "timeout_secs" => "timeout",
+                "idle_timeout_secs" => "idle-timeout",
+                "stuck_after_secs" => "stuck-after",
+                "after_keys" => "after-key",
+                "expect_files" => "expect-file",
+                "requires" => "require",
+                "tolerates" => "tolerate",
+                "spawn_repos" => "spawn-repo",
+                "cache_dirs" => "cache-dir",
+                other => other,
+            }
+            .replace('_', "-");
+            assert!(flags.contains(flag.as_str()), "CLI submit has no --{flag}");
         }
     }
 
@@ -1125,19 +1218,21 @@ mod tests {
         .await;
         let client = Client::new(&server.url, TOKEN, None).unwrap();
         let host = Host::connected(client);
-        let (_, structured, failed) = tool_result(
+        let (text, structured, failed) = tool_result(
             &call_tool(
                 &host,
                 "lu_submit",
                 json!({
                     "repo": "/srv/repo", "ref": "main", "task": "all fields",
-                    "require": ["gpu", "linux"],
+                    "requires": ["gpu", "linux"],
+                    "tolerates": ["slow", "noisy"],
                     "fallbacks": [
                         {"provider": "copilot", "model": "gpt"},
                         {"provider": "codex"}
                     ],
                     "collect": "both",
                     "include_failed": true,
+                    "allow_empty": true,
                     "on_conflict": "markers",
                     "after": [dependency],
                     "after_keys": ["dep-key"],
@@ -1149,6 +1244,11 @@ mod tests {
                     "stuck_after": 240,
                     "stuck_after_secs": 999,
                     "harness": "claude",
+                    "allow_spawn": true,
+                    "spawn_inherit": true,
+                    "spawn_repos": ["/srv/child"],
+                    "workspace": "keep_on_failure",
+                    "cache_dirs": ["target"],
                     "expect_files": ["REVIEW.md"],
                     "expect_changed": ["src/**"],
                     "forbid_changed": ["Cargo.lock"],
@@ -1159,9 +1259,16 @@ mod tests {
             )
             .await,
         );
-        assert!(!failed);
+        assert!(!failed, "{text}");
         let body = &post_bodies(&server)[0];
         assert_eq!(body["requires"], json!(["gpu", "linux"]));
+        assert_eq!(body["tolerates"], json!(["slow", "noisy"]));
+        assert_eq!(body["allow_empty"], true);
+        assert_eq!(body["allow_spawn"], true);
+        assert_eq!(body["spawn_inherit"], true);
+        assert_eq!(body["spawn_repos"], json!(["/srv/child"]));
+        assert_eq!(body["workspace"], "keep_on_failure");
+        assert_eq!(body["cache_dirs"], json!(["target"]));
         assert_eq!(
             body["fallbacks"],
             json!([
@@ -1190,6 +1297,13 @@ mod tests {
             })
         );
         assert_eq!(structured["spec"]["requires"], body["requires"]);
+        assert_eq!(structured["spec"]["tolerates"], body["tolerates"]);
+        assert_eq!(structured["spec"]["allow_empty"], true);
+        assert_eq!(structured["spec"]["allow_spawn"], true);
+        assert_eq!(structured["spec"]["spawn_inherit"], true);
+        assert_eq!(structured["spec"]["spawn_repos"], body["spawn_repos"]);
+        assert_eq!(structured["spec"]["workspace"], "keep_on_failure");
+        assert_eq!(structured["spec"]["cache_dirs"], body["cache_dirs"]);
         assert_eq!(
             structured["spec"]["fallbacks"],
             json!([
@@ -1228,12 +1342,20 @@ mod tests {
         let client = Client::new(&server.url, TOKEN, None).unwrap();
         let host = Host::connected(client);
         let mut job = batch_job("a", json!([]));
-        job["require"] = json!(["gpu"]);
+        job["requires"] = json!(["gpu"]);
+        job["tolerates"] = json!(["slow"]);
         job["fallbacks"] = json!([{"provider": "copilot", "model": "gpt"}]);
         job["collect"] = json!("files");
         job["include_failed"] = json!(true);
+        job["allow_empty"] = json!(true);
         job["on_conflict"] = json!("skip");
+        job["after"] = json!([dependency]);
         job["after_keys"] = json!(["dep-key"]);
+        job["allow_spawn"] = json!(true);
+        job["spawn_inherit"] = json!(true);
+        job["spawn_repos"] = json!(["/srv/child"]);
+        job["workspace"] = json!("keep");
+        job["cache_dirs"] = json!(["target"]);
         job["timeout"] = json!(90);
         job["timeout_secs"] = json!(999);
         job["idle_timeout"] = json!(30);
@@ -1247,6 +1369,13 @@ mod tests {
         assert_eq!(structured["submitted_count"], 1);
         let body = &post_bodies(&server)[0];
         assert_eq!(body["requires"], json!(["gpu"]));
+        assert_eq!(body["tolerates"], json!(["slow"]));
+        assert_eq!(body["allow_empty"], true);
+        assert_eq!(body["allow_spawn"], true);
+        assert_eq!(body["spawn_inherit"], true);
+        assert_eq!(body["spawn_repos"], json!(["/srv/child"]));
+        assert_eq!(body["workspace"], "keep");
+        assert_eq!(body["cache_dirs"], json!(["target"]));
         assert_eq!(
             body["fallbacks"],
             json!([{"provider": "copilot", "model": "gpt"}])
@@ -1270,8 +1399,11 @@ mod tests {
         source["spec"] = json!({
             "source": {"repo": "/srv/repo", "ref": "main"}, "task": "go",
             "provider": "primary", "harness": "opencode",
-            "requires": ["gpu"], "fallbacks": [{"provider": "copilot"}],
-            "collect": "files", "include_failed": false,
+            "requires": ["gpu"], "tolerates": ["slow"],
+            "fallbacks": [{"provider": "copilot"}],
+            "collect": "files", "include_failed": false, "allow_empty": true,
+            "allow_spawn": true, "spawn_inherit": true, "spawn_repos": ["/srv/child"],
+            "workspace": "keep", "cache_dirs": ["target"],
             "on_conflict": "skip", "timeout_secs": 500, "idle_timeout_secs": 250,
             "on_stuck": "cancel", "stuck_after_secs": 300,
             "after": [dependency], "idempotency_key": "old-key"
@@ -1296,6 +1428,13 @@ mod tests {
             tool_result(&call_tool(&host, "lu_retry", json!({"id": done})).await);
         assert!(!failed, "{text}");
         assert_eq!(structured["spec"]["requires"], json!(["gpu"]));
+        assert_eq!(structured["spec"]["tolerates"], json!(["slow"]));
+        assert_eq!(structured["spec"]["allow_empty"], true);
+        assert_eq!(structured["spec"]["allow_spawn"], true);
+        assert_eq!(structured["spec"]["spawn_inherit"], true);
+        assert_eq!(structured["spec"]["spawn_repos"], json!(["/srv/child"]));
+        assert_eq!(structured["spec"]["workspace"], "keep");
+        assert_eq!(structured["spec"]["cache_dirs"], json!(["target"]));
         assert_eq!(
             structured["spec"]["fallbacks"],
             json!([{"provider": "copilot", "model": null}])
@@ -1315,11 +1454,18 @@ mod tests {
                 "lu_retry",
                 json!({
                     "id": done,
-                    "require": [],
+                    "requires": [],
+                    "tolerates": [],
                     "fallbacks": [],
                     "collect": "apply",
                     "include_failed": true,
+                    "allow_empty": false,
                     "on_conflict": "markers",
+                    "allow_spawn": false,
+                    "spawn_inherit": false,
+                    "spawn_repos": [],
+                    "workspace": "ephemeral",
+                    "cache_dirs": [],
                     "after": [],
                     "timeout": 90,
                     "idle_timeout": 30,
@@ -1332,10 +1478,17 @@ mod tests {
         );
         assert!(!failed, "{text}");
         assert_eq!(structured["spec"]["requires"], json!([]));
+        assert_eq!(structured["spec"]["tolerates"], json!([]));
         assert_eq!(structured["spec"]["fallbacks"], json!([]));
         assert_eq!(structured["spec"]["collect"], "apply");
         assert_eq!(structured["spec"]["include_failed"], true);
+        assert_eq!(structured["spec"]["allow_empty"], false);
         assert_eq!(structured["spec"]["on_conflict"], "markers");
+        assert_eq!(structured["spec"]["allow_spawn"], false);
+        assert_eq!(structured["spec"]["spawn_inherit"], false);
+        assert_eq!(structured["spec"]["spawn_repos"], json!([]));
+        assert_eq!(structured["spec"]["workspace"], "ephemeral");
+        assert_eq!(structured["spec"]["cache_dirs"], json!([]));
         assert_eq!(structured["after"], json!([]));
         assert_eq!(structured["spec"]["timeout_secs"], 90);
         assert_eq!(structured["spec"]["idle_timeout_secs"], 30);
@@ -1354,6 +1507,9 @@ mod tests {
             .map(|i| json!({"provider": format!("provider-{i}")}))
             .collect::<Vec<_>>();
         let keys = (0..17).map(|i| format!("dep-{i}")).collect::<Vec<_>>();
+        let taints = (0..9).map(|i| format!("taint-{i}")).collect::<Vec<_>>();
+        let repos = (0..17).map(|i| format!("repo-{i}")).collect::<Vec<_>>();
+        let dirs = (0..17).map(|i| format!("dir-{i}")).collect::<Vec<_>>();
         let done = job_id();
         let done_job = job_json(&done, "done");
         let done_path = format!("/v1/jobs/{done}");
@@ -1391,13 +1547,33 @@ mod tests {
         let mut cases = vec![
             (
                 "lu_submit",
-                json!({"require": labels}),
+                json!({"requires": labels}),
                 "requires: must name at most 8 labels (got 9)",
             ),
             (
                 "lu_submit",
                 json!({"fallbacks": choices}),
                 "fallbacks: must name at most 4 choices (got 5)",
+            ),
+            (
+                "lu_submit",
+                json!({"tolerates": taints}),
+                "tolerates: must name at most 8 taints (got 9)",
+            ),
+            (
+                "lu_submit",
+                json!({"spawn_repos": repos}),
+                "spawn_repos: must name at most 16 repositories (got 17)",
+            ),
+            (
+                "lu_submit",
+                json!({"cache_dirs": dirs}),
+                "cache_dirs: must name at most 16 directories (got 17)",
+            ),
+            (
+                "lu_submit",
+                json!({"workspace": "nope"}),
+                "invalid workspace policy \"nope\"; expected one of ephemeral, keep_on_failure, keep",
             ),
             (
                 "lu_submit",
@@ -1468,7 +1644,7 @@ mod tests {
                 "lu_submit_many",
                 json!({"jobs": [{
                     "name": "a", "repo": "/srv/repo", "ref": "main", "task": "go",
-                    "require": (0..9).map(|i| format!("label-{i}")).collect::<Vec<_>>()
+                    "requires": (0..9).map(|i| format!("label-{i}")).collect::<Vec<_>>()
                 }]}),
                 "requires: must name at most 8 labels (got 9)",
             ),

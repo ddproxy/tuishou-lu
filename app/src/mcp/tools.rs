@@ -6,10 +6,8 @@ use std::path::Path;
 use lu_client::{ApiError, Client, JobView, ListNodes, NodeStats, NodeView};
 use lu_proto::{
     truncate_chars, ArtifactName, Choice, CollectMode, ExpectMode, ExpectSpec, HarnessState, JobId,
-    JobSpec, JobState, NodeName, OnConflict, StuckPolicy, DEFAULT_PRIORITY, DEFAULT_TIMEOUT_SECS,
-    MAX_AFTER_JOBS, MAX_DIFF_BYTES, MAX_EXPECT_ITEMS, MAX_FALLBACKS, MAX_GROUP_RUNNING,
-    MAX_IDLE_TIMEOUT_SECS, MAX_PRIORITY, MAX_REQUIRES_LABELS, MAX_STUCK_AFTER_SECS,
-    MAX_TIMEOUT_SECS, MIN_PRIORITY, MIN_STUCK_AFTER_SECS, MIN_TIMEOUT_SECS,
+    JobSpec, JobState, NodeName, OnConflict, SpecDefault, SpecInputKind, StuckPolicy,
+    WorkspacePolicy, DEFAULT_PRIORITY, DEFAULT_TIMEOUT_SECS, MAX_AFTER_JOBS, MAX_GROUP_RUNNING,
 };
 use lu_tui::graph::{self, Graph};
 use serde_json::{json, Map, Value};
@@ -169,11 +167,6 @@ const fn object_item(fields: &'static [Field]) -> Field {
     }
 }
 
-const fn spec_bounds(mut field: Field) -> Field {
-    field.spec_bounds = true;
-    field
-}
-
 struct ToolDef {
     name: &'static str,
     description: &'static str,
@@ -185,164 +178,6 @@ struct ToolDef {
 const ID_FIELD: Field = required("id", "string", "Job id");
 const NODE_FIELD: Field = required("node", "string", "Node name");
 static STRING_ITEM: Field = required("", "string", "");
-const AFTER_NAMES_FIELD: Field = array(
-    "after_names",
-    "Names of earlier jobs in this call",
-    &STRING_ITEM,
-    false,
-    0,
-    MAX_AFTER_JOBS as i64,
-);
-const fn with_default(mut field: Field, default: i64) -> Field {
-    field.default_int = Some(default);
-    field
-}
-
-const fn timeout_field(key: &'static str, default: bool) -> Field {
-    let field = spec_bounds(limited(
-        optional(key, "integer", "Job timeout in seconds"),
-        MIN_TIMEOUT_SECS as i64,
-        MAX_TIMEOUT_SECS as i64,
-    ));
-    if default {
-        with_default(field, DEFAULT_TIMEOUT_SECS as i64)
-    } else {
-        field
-    }
-}
-
-const fn idle_timeout_field(key: &'static str) -> Field {
-    spec_bounds(limited(
-        optional(
-            key,
-            "integer",
-            "Stop the harness after this many seconds without output",
-        ),
-        MIN_TIMEOUT_SECS as i64,
-        MAX_IDLE_TIMEOUT_SECS as i64,
-    ))
-}
-
-const fn stuck_after_field(key: &'static str) -> Field {
-    spec_bounds(limited(
-        optional(
-            key,
-            "integer",
-            "Seconds continuously stuck before acting; absent uses the agent default",
-        ),
-        MIN_STUCK_AFTER_SECS as i64,
-        MAX_STUCK_AFTER_SECS as i64,
-    ))
-}
-
-const ON_STUCK_FIELD: Field = optional(
-    "on_stuck",
-    "string",
-    "Action when continuously stuck: none, cancel or retry; absent uses the agent default",
-);
-const STUCK_AFTER_SECS_FIELD: Field = stuck_after_field("stuck_after_secs");
-const STUCK_AFTER_FIELD: Field = stuck_after_field("stuck_after");
-const TIMEOUT_SECS_FIELD: Field = timeout_field("timeout_secs", true);
-const TIMEOUT_FIELD: Field = timeout_field("timeout", false);
-const RETRY_TIMEOUT_SECS_FIELD: Field = timeout_field("timeout_secs", false);
-const RETRY_TIMEOUT_FIELD: Field = timeout_field("timeout", false);
-const IDLE_TIMEOUT_SECS_FIELD: Field = idle_timeout_field("idle_timeout_secs");
-const IDLE_TIMEOUT_FIELD: Field = idle_timeout_field("idle_timeout");
-const COLLECT_FIELD: Field = optional(
-    "collect",
-    "string",
-    "Collect dependency inputs into .lu/inputs: none, files, apply or both; defaults to apply",
-);
-const INCLUDE_FAILED_FIELD: Field = optional(
-    "include_failed",
-    "boolean",
-    "Include failed and cancelled dependencies as inputs when they stored a diff",
-);
-const ON_CONFLICT_FIELD: Field = optional(
-    "on_conflict",
-    "string",
-    "Handle input patches that do not apply: fail, markers or skip; defaults to fail",
-);
-const EXPECT_FILES_FIELD: Field = spec_bounds(array(
-    "expect_files",
-    "Relative working-tree paths that must exist after the run, at most 16",
-    &STRING_ITEM,
-    false,
-    0,
-    MAX_EXPECT_ITEMS as i64,
-));
-const EXPECT_CHANGED_FIELD: Field = spec_bounds(array(
-    "expect_changed",
-    "Globs that at least one changed path must match, at most 16",
-    &STRING_ITEM,
-    false,
-    0,
-    MAX_EXPECT_ITEMS as i64,
-));
-const FORBID_CHANGED_FIELD: Field = spec_bounds(array(
-    "forbid_changed",
-    "Globs that no changed path may match, at most 16",
-    &STRING_ITEM,
-    false,
-    0,
-    MAX_EXPECT_ITEMS as i64,
-));
-const MIN_DIFF_BYTES_FIELD: Field = limited(
-    optional(
-        "min_diff_bytes",
-        "integer",
-        "Minimum exported diff size in bytes",
-    ),
-    0,
-    MAX_DIFF_BYTES as i64,
-);
-const MAX_DIFF_BYTES_FIELD: Field = limited(
-    optional(
-        "max_diff_bytes",
-        "integer",
-        "Maximum exported diff size in bytes",
-    ),
-    0,
-    MAX_DIFF_BYTES as i64,
-);
-const EXPECT_MODE_FIELD: Field = optional(
-    "expect_mode",
-    "string",
-    "Unmet expectations: suspect adds an outcome note, fail fails the run",
-);
-const HARNESS_FIELD: Field = optional("harness", "string", "Harness name");
-const PRIORITY_FIELD: Field = bounded(
-    optional(
-        "priority",
-        "integer",
-        "Dispatch priority, 0 (lowest) to 9 (highest); defaults to 5",
-    ),
-    MIN_PRIORITY as i64,
-    MAX_PRIORITY as i64,
-    DEFAULT_PRIORITY as i64,
-);
-const RETRY_PRIORITY_FIELD: Field = limited(
-    optional(
-        "priority",
-        "integer",
-        "Replace the dispatch priority, 0 (lowest) to 9 (highest)",
-    ),
-    MIN_PRIORITY as i64,
-    MAX_PRIORITY as i64,
-);
-const GROUP_FIELD: Field = optional(
-    "group",
-    "string",
-    "Concurrency group name, 1-64 chars from A-Z a-z 0-9 . _ -",
-);
-const REQUIRE_FIELD: Field = spec_bounds(array(
-    "require",
-    "Node labels required by this job, at most 8",
-    &STRING_ITEM,
-    false,
-    0,
-    MAX_REQUIRES_LABELS as i64,
-));
 static FALLBACK_FIELDS: &[Field] = &[
     required("provider", "string", "Provider name"),
     optional(
@@ -352,25 +187,101 @@ static FALLBACK_FIELDS: &[Field] = &[
     ),
 ];
 static FALLBACK_ITEM: Field = object_item(FALLBACK_FIELDS);
-const FALLBACKS_FIELD: Field = spec_bounds(array(
-    "fallbacks",
-    "Alternate providers in order, at most 4",
-    &FALLBACK_ITEM,
+
+/// Build a tool field from the shared spec input table. Schema and argument validation both use
+/// this conversion, so a field cannot appear in one without the other.
+const fn spec_field(name: &'static str) -> Field {
+    let input = JobSpec::input(name);
+    let (kind, item) = match input.kind {
+        SpecInputKind::String => ("string", None),
+        SpecInputKind::Boolean => ("boolean", None),
+        SpecInputKind::Integer => ("integer", None),
+        SpecInputKind::Strings => ("array", Some(&STRING_ITEM)),
+        SpecInputKind::Choices => ("array", Some(&FALLBACK_ITEM)),
+    };
+    let (default_int, default_str) = match input.default {
+        Some(SpecDefault::Int(value)) => (Some(value), None),
+        Some(SpecDefault::Str(value)) => (None, Some(value)),
+        None => (None, None),
+    };
+    Field {
+        key: input.name,
+        kind,
+        description: input.description,
+        required: input.required,
+        default_int,
+        default_str,
+        min: input.min,
+        max: input.max,
+        item,
+        fields: None,
+        spec_bounds: input.spec_bounds,
+    }
+}
+
+/// Retry overrides inherit absent spec fields, so their schema advertises no defaults.
+const fn without_default(mut field: Field) -> Field {
+    field.default_int = None;
+    field.default_str = None;
+    field
+}
+
+const AFTER_NAMES_FIELD: Field = array(
+    "after_names",
+    "Names of earlier jobs in this call",
+    &STRING_ITEM,
     false,
     0,
-    MAX_FALLBACKS as i64,
-));
+    MAX_AFTER_JOBS as i64,
+);
+const ON_STUCK_FIELD: Field = spec_field("on_stuck");
+const STUCK_AFTER_SECS_FIELD: Field = spec_field("stuck_after_secs");
+const STUCK_AFTER_FIELD: Field = spec_field("stuck_after");
+const TIMEOUT_SECS_FIELD: Field = spec_field("timeout_secs");
+const TIMEOUT_FIELD: Field = spec_field("timeout");
+const RETRY_TIMEOUT_SECS_FIELD: Field = without_default(TIMEOUT_SECS_FIELD);
+const RETRY_TIMEOUT_FIELD: Field = without_default(TIMEOUT_FIELD);
+const IDLE_TIMEOUT_SECS_FIELD: Field = spec_field("idle_timeout_secs");
+const IDLE_TIMEOUT_FIELD: Field = spec_field("idle_timeout");
+const COLLECT_FIELD: Field = spec_field("collect");
+const INCLUDE_FAILED_FIELD: Field = spec_field("include_failed");
+const ALLOW_EMPTY_FIELD: Field = spec_field("allow_empty");
+const ON_CONFLICT_FIELD: Field = spec_field("on_conflict");
+const EXPECT_FILES_FIELD: Field = spec_field("expect_files");
+const EXPECT_CHANGED_FIELD: Field = spec_field("expect_changed");
+const FORBID_CHANGED_FIELD: Field = spec_field("forbid_changed");
+const MIN_DIFF_BYTES_FIELD: Field = spec_field("min_diff_bytes");
+const MAX_DIFF_BYTES_FIELD: Field = spec_field("max_diff_bytes");
+const EXPECT_MODE_FIELD: Field = spec_field("expect_mode");
+const HARNESS_FIELD: Field = spec_field("harness");
+const RETRY_HARNESS_FIELD: Field = without_default(HARNESS_FIELD);
+const PRIORITY_FIELD: Field = spec_field("priority");
+const RETRY_PRIORITY_FIELD: Field = without_default(PRIORITY_FIELD);
+const GROUP_FIELD: Field = spec_field("group");
+const REQUIRES_FIELD: Field = spec_field("requires");
+const TOLERATES_FIELD: Field = spec_field("tolerates");
+const FALLBACKS_FIELD: Field = spec_field("fallbacks");
+const AFTER_FIELD: Field = spec_field("after");
+const AFTER_KEYS_FIELD: Field = spec_field("after_keys");
+const ALLOW_SPAWN_FIELD: Field = spec_field("allow_spawn");
+const SPAWN_INHERIT_FIELD: Field = spec_field("spawn_inherit");
+const SPAWN_REPOS_FIELD: Field = spec_field("spawn_repos");
+const WORKSPACE_FIELD: Field = spec_field("workspace");
+const CACHE_DIRS_FIELD: Field = spec_field("cache_dirs");
+const KEY_FIELD: Field = spec_field("key");
 static JOB_FIELDS: &[Field] = &[
     required("name", "string", "Name used by later after_names entries"),
-    required("repo", "string", "Repository URL or absolute local path"),
-    required("ref", "string", "Git ref to check out"),
-    required("task", "string", "Task text, never a path"),
-    optional("provider", "string", "Provider name"),
-    optional("model", "string", "Model name"),
-    REQUIRE_FIELD,
+    spec_field("repo"),
+    spec_field("ref"),
+    spec_field("task"),
+    spec_field("provider"),
+    spec_field("model"),
+    REQUIRES_FIELD,
+    TOLERATES_FIELD,
     FALLBACKS_FIELD,
     COLLECT_FIELD,
     INCLUDE_FAILED_FIELD,
+    ALLOW_EMPTY_FIELD,
     PRIORITY_FIELD,
     GROUP_FIELD,
     EXPECT_FILES_FIELD,
@@ -388,31 +299,92 @@ static JOB_FIELDS: &[Field] = &[
     STUCK_AFTER_SECS_FIELD,
     STUCK_AFTER_FIELD,
     HARNESS_FIELD,
-    optional(
-        "key",
-        "string",
-        "Idempotency key; derived from the spec when absent",
-    ),
+    KEY_FIELD,
+    AFTER_FIELD,
     AFTER_NAMES_FIELD,
     AFTER_KEYS_FIELD,
+    ALLOW_SPAWN_FIELD,
+    SPAWN_INHERIT_FIELD,
+    SPAWN_REPOS_FIELD,
+    WORKSPACE_FIELD,
+    CACHE_DIRS_FIELD,
 ];
 static JOB_ITEM: Field = object_item(JOB_FIELDS);
-const AFTER_FIELD: Field = spec_bounds(array(
-    "after",
-    "Job ids that must finish first",
-    &STRING_ITEM,
-    false,
-    0,
-    MAX_AFTER_JOBS as i64,
-));
-const AFTER_KEYS_FIELD: Field = spec_bounds(array(
-    "after_keys",
-    "Idempotency keys of jobs that must finish first",
-    &STRING_ITEM,
-    false,
-    0,
-    MAX_AFTER_JOBS as i64,
-));
+static SUBMIT_FIELDS: &[Field] = &[
+    spec_field("repo"),
+    spec_field("ref"),
+    spec_field("task"),
+    spec_field("harness"),
+    spec_field("provider"),
+    spec_field("model"),
+    FALLBACKS_FIELD,
+    TIMEOUT_SECS_FIELD,
+    TIMEOUT_FIELD,
+    IDLE_TIMEOUT_SECS_FIELD,
+    IDLE_TIMEOUT_FIELD,
+    ON_STUCK_FIELD,
+    STUCK_AFTER_SECS_FIELD,
+    STUCK_AFTER_FIELD,
+    AFTER_FIELD,
+    AFTER_KEYS_FIELD,
+    COLLECT_FIELD,
+    INCLUDE_FAILED_FIELD,
+    ON_CONFLICT_FIELD,
+    ALLOW_EMPTY_FIELD,
+    EXPECT_FILES_FIELD,
+    EXPECT_CHANGED_FIELD,
+    FORBID_CHANGED_FIELD,
+    MIN_DIFF_BYTES_FIELD,
+    MAX_DIFF_BYTES_FIELD,
+    EXPECT_MODE_FIELD,
+    REQUIRES_FIELD,
+    TOLERATES_FIELD,
+    PRIORITY_FIELD,
+    GROUP_FIELD,
+    ALLOW_SPAWN_FIELD,
+    SPAWN_INHERIT_FIELD,
+    SPAWN_REPOS_FIELD,
+    WORKSPACE_FIELD,
+    CACHE_DIRS_FIELD,
+    KEY_FIELD,
+];
+/// Retry inherits the source fields, so only overrides are listed.
+static RETRY_FIELDS: &[Field] = &[
+    ID_FIELD,
+    spec_field("provider"),
+    spec_field("model"),
+    FALLBACKS_FIELD,
+    RETRY_TIMEOUT_SECS_FIELD,
+    RETRY_TIMEOUT_FIELD,
+    IDLE_TIMEOUT_SECS_FIELD,
+    IDLE_TIMEOUT_FIELD,
+    ON_STUCK_FIELD,
+    STUCK_AFTER_SECS_FIELD,
+    STUCK_AFTER_FIELD,
+    AFTER_FIELD,
+    AFTER_KEYS_FIELD,
+    COLLECT_FIELD,
+    INCLUDE_FAILED_FIELD,
+    ON_CONFLICT_FIELD,
+    ALLOW_EMPTY_FIELD,
+    EXPECT_FILES_FIELD,
+    EXPECT_CHANGED_FIELD,
+    FORBID_CHANGED_FIELD,
+    MIN_DIFF_BYTES_FIELD,
+    MAX_DIFF_BYTES_FIELD,
+    EXPECT_MODE_FIELD,
+    REQUIRES_FIELD,
+    TOLERATES_FIELD,
+    RETRY_PRIORITY_FIELD,
+    GROUP_FIELD,
+    ALLOW_SPAWN_FIELD,
+    SPAWN_INHERIT_FIELD,
+    SPAWN_REPOS_FIELD,
+    WORKSPACE_FIELD,
+    CACHE_DIRS_FIELD,
+    RETRY_HARNESS_FIELD,
+    KEY_FIELD,
+];
 
 const TOOLS: &[ToolDef] = &[
     ToolDef {
@@ -495,41 +467,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "lu_submit",
         description: "Submit one job. A key is derived from the spec when none is given.",
-        fields: &[
-            required("repo", "string", "Repository URL or absolute local path"),
-            required("ref", "string", "Git ref to check out"),
-            required("task", "string", "Task text, never a path"),
-            PRIORITY_FIELD,
-            GROUP_FIELD,
-            optional("provider", "string", "Provider name"),
-            optional("model", "string", "Model name"),
-            REQUIRE_FIELD,
-            FALLBACKS_FIELD,
-            COLLECT_FIELD,
-            EXPECT_FILES_FIELD,
-            EXPECT_CHANGED_FIELD,
-            FORBID_CHANGED_FIELD,
-            MIN_DIFF_BYTES_FIELD,
-            MAX_DIFF_BYTES_FIELD,
-            EXPECT_MODE_FIELD,
-            INCLUDE_FAILED_FIELD,
-            ON_CONFLICT_FIELD,
-            AFTER_FIELD,
-            AFTER_KEYS_FIELD,
-            TIMEOUT_SECS_FIELD,
-            TIMEOUT_FIELD,
-            IDLE_TIMEOUT_SECS_FIELD,
-            IDLE_TIMEOUT_FIELD,
-            ON_STUCK_FIELD,
-            STUCK_AFTER_SECS_FIELD,
-            STUCK_AFTER_FIELD,
-            HARNESS_FIELD,
-            optional(
-                "key",
-                "string",
-                "Idempotency key; derived from the spec when absent",
-            ),
-        ],
+        fields: SUBMIT_FIELDS,
         read_only: false,
         destructive: false,
     },
@@ -623,35 +561,7 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "lu_retry",
         description: "Resubmit a finished job's spec as a new job.",
-        fields: &[
-            ID_FIELD,
-            optional("provider", "string", "Replace the provider name"),
-            optional("model", "string", "Replace the model name"),
-            REQUIRE_FIELD,
-            FALLBACKS_FIELD,
-            EXPECT_FILES_FIELD,
-            EXPECT_CHANGED_FIELD,
-            FORBID_CHANGED_FIELD,
-            MIN_DIFF_BYTES_FIELD,
-            MAX_DIFF_BYTES_FIELD,
-            EXPECT_MODE_FIELD,
-            COLLECT_FIELD,
-            INCLUDE_FAILED_FIELD,
-            RETRY_PRIORITY_FIELD,
-            GROUP_FIELD,
-            ON_CONFLICT_FIELD,
-            AFTER_FIELD,
-            AFTER_KEYS_FIELD,
-            RETRY_TIMEOUT_SECS_FIELD,
-            RETRY_TIMEOUT_FIELD,
-            IDLE_TIMEOUT_SECS_FIELD,
-            IDLE_TIMEOUT_FIELD,
-            ON_STUCK_FIELD,
-            STUCK_AFTER_SECS_FIELD,
-            STUCK_AFTER_FIELD,
-            HARNESS_FIELD,
-            optional("key", "string", "Idempotency key for the new job"),
-        ],
+        fields: RETRY_FIELDS,
         read_only: false,
         destructive: false,
     },
@@ -1042,6 +952,16 @@ fn spec_on_conflict(args: &Value) -> Result<OnConflict, ToolError> {
     }
 }
 
+/// `workspace` is parsed by `lu-proto`, so the CLI and MCP accept the same spellings.
+fn spec_workspace(args: &Value) -> Result<Option<WorkspacePolicy>, ToolError> {
+    args.get("workspace")
+        .map(|value| {
+            WorkspacePolicy::parse(value.as_str().unwrap_or_default())
+                .map_err(|error| ToolError::Failed(error.to_string()))
+        })
+        .transpose()
+}
+
 fn spec_expect(args: &Value) -> Result<Option<ExpectSpec>, ToolError> {
     let keys = [
         "expect_files",
@@ -1108,11 +1028,17 @@ fn build_spec(args: &Value, after: Vec<JobId>) -> Result<JobSpec, ToolError> {
         model: optional_string(args, "model"),
         priority: spec_priority(args),
         group: optional_string(args, "group"),
-        allow_spawn: false,
-        spawn_inherit: false,
-        spawn_repos: Vec::new(),
-        workspace: None,
-        cache_dirs: Vec::new(),
+        allow_spawn: args
+            .get("allow_spawn")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        spawn_inherit: args
+            .get("spawn_inherit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        spawn_repos: field_strings(args, "spawn_repos"),
+        workspace: spec_workspace(args)?,
+        cache_dirs: field_strings(args, "cache_dirs"),
         context: None,
         origin: None,
         origin_ref: None,
@@ -1131,9 +1057,12 @@ fn build_spec(args: &Value, after: Vec<JobId>) -> Result<JobSpec, ToolError> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         on_conflict: spec_on_conflict(args)?,
-        allow_empty: false,
-        requires: field_strings(args, "require"),
-        tolerates: Vec::new(),
+        allow_empty: args
+            .get("allow_empty")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        requires: field_strings(args, "requires"),
+        tolerates: field_strings(args, "tolerates"),
         fallbacks: spec_fallbacks(args),
         expect: spec_expect(args)?,
         stack_union_paths: Vec::new(),
@@ -1213,14 +1142,21 @@ fn submit_output(view: &JobView) -> ToolOutput {
                 "model": view.spec.model.as_deref().map(clean),
                 "harness": clean(&view.spec.harness),
                 "requires": view.spec.requires.iter().map(|label| clean(label)).collect::<Vec<_>>(),
+                "tolerates": view.spec.tolerates.iter().map(|taint| clean(taint)).collect::<Vec<_>>(),
                 "fallbacks": view.spec.fallbacks.iter().map(|choice| json!({
                     "provider": clean(&choice.provider),
                     "model": choice.model.as_deref().map(clean)
                 })).collect::<Vec<_>>(),
                 "collect": view.spec.collect.as_str(),
                 "include_failed": view.spec.include_failed,
+                "allow_empty": view.spec.allow_empty,
                 "priority": view.spec.priority,
                 "group": view.spec.group.as_deref().map(clean),
+                "allow_spawn": view.spec.allow_spawn,
+                "spawn_inherit": view.spec.spawn_inherit,
+                "spawn_repos": view.spec.spawn_repos.iter().map(|repo| clean(repo)).collect::<Vec<_>>(),
+                "workspace": view.spec.workspace.map(|policy| policy.as_str()),
+                "cache_dirs": view.spec.cache_dirs.iter().map(|dir| clean(dir)).collect::<Vec<_>>(),
                 "expect": view.spec.expect.as_ref().map(|expect| json!({
                     "files": expect.files.iter().map(|p| clean(p)).collect::<Vec<_>>(),
                     "changed": expect.changed.iter().map(|p| clean(p)).collect::<Vec<_>>(),
@@ -1382,7 +1318,8 @@ async fn submit_many(host: &Host, args: &Value) -> Result<ToolOutput, ToolError>
     let mut entries = Vec::with_capacity(jobs.len());
     for entry in jobs {
         let name = entry["name"].as_str().unwrap_or_default().to_owned();
-        let spec = build_spec(entry, Vec::new())?;
+        let after = parse_ids(&field_strings(entry, "after"))?;
+        let spec = build_spec(entry, after)?;
         entries.push(BatchEntry {
             name,
             after_names: field_strings(entry, "after_names"),
@@ -1648,8 +1585,11 @@ async fn retry(host: &Host, args: &Value) -> Result<ToolOutput, ToolError> {
     if let Some(model) = optional_string(args, "model") {
         spec.model = Some(model);
     }
-    if args.get("require").is_some() {
-        spec.requires = field_strings(args, "require");
+    if args.get("requires").is_some() {
+        spec.requires = field_strings(args, "requires");
+    }
+    if args.get("tolerates").is_some() {
+        spec.tolerates = field_strings(args, "tolerates");
     }
     if args.get("fallbacks").is_some() {
         spec.fallbacks = spec_fallbacks(args);
@@ -1659,6 +1599,9 @@ async fn retry(host: &Host, args: &Value) -> Result<ToolOutput, ToolError> {
     }
     if let Some(include_failed) = args.get("include_failed").and_then(Value::as_bool) {
         spec.include_failed = include_failed;
+    }
+    if let Some(allow_empty) = args.get("allow_empty").and_then(Value::as_bool) {
+        spec.allow_empty = allow_empty;
     }
     if args.get("on_conflict").is_some() {
         spec.on_conflict = spec_on_conflict(args)?;
@@ -1690,6 +1633,21 @@ async fn retry(host: &Host, args: &Value) -> Result<ToolOutput, ToolError> {
     }
     if let Some(group) = optional_string(args, "group") {
         spec.group = Some(group);
+    }
+    if let Some(allow_spawn) = args.get("allow_spawn").and_then(Value::as_bool) {
+        spec.allow_spawn = allow_spawn;
+    }
+    if let Some(spawn_inherit) = args.get("spawn_inherit").and_then(Value::as_bool) {
+        spec.spawn_inherit = spawn_inherit;
+    }
+    if args.get("spawn_repos").is_some() {
+        spec.spawn_repos = field_strings(args, "spawn_repos");
+    }
+    if args.get("workspace").is_some() {
+        spec.workspace = spec_workspace(args)?;
+    }
+    if args.get("cache_dirs").is_some() {
+        spec.cache_dirs = field_strings(args, "cache_dirs");
     }
     if args.get("after").is_some() || args.get("after_keys").is_some() {
         let ids = parse_ids(&field_strings(args, "after"))?;

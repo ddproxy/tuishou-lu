@@ -55,9 +55,10 @@ pub use spec::{
     effective_stuck, redact_repo, valid_group, validate_idempotency_key, validate_stack_paths,
     Choice, CollectMode, CollectModeError, ExpectEdit, ExpectMode, ExpectModeError, ExpectSpec,
     GateFailureMode, GateFailureModeError, JobEdit, JobSpec, JobSpecError, OnConflict,
-    OnConflictError, PublishSpec, PublishTarget, SourceSpec, StuckPolicy, StuckPolicyError,
-    WorkspacePolicy, WorkspacePolicyError, ANY_PROVIDER, COLLECT_MODES, DEFAULT_PUBLISH_BRANCH,
-    EXPECT_MODES, GATE_FAILURE_MODES, ON_CONFLICT_MODES, STUCK_POLICIES, WORKSPACE_POLICIES,
+    OnConflictError, PublishSpec, PublishTarget, SourceSpec, SpecDefault, SpecInput, SpecInputKind,
+    StuckPolicy, StuckPolicyError, WorkspacePolicy, WorkspacePolicyError, ANY_PROVIDER,
+    COLLECT_MODES, DEFAULT_PUBLISH_BRANCH, EXPECT_MODES, GATE_FAILURE_MODES, ON_CONFLICT_MODES,
+    STUCK_POLICIES, WORKSPACE_POLICIES,
 };
 pub use state::{CancelEffect, JobState, ParseJobStateError};
 pub use stats::{
