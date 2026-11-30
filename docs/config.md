@@ -33,6 +33,7 @@ At least one of `[controller]` and `[agent]` must be present. A file may contain
 | `agents` | no | `[]` | Array of `[[controller.agents]]` tables. With no agent entries, no agent token can authenticate. |
 | `operators` | no | `[]` | Array of `[[controller.operators]]` tables. With no operator entries, no operator token can authenticate. |
 | `repos` | no | `[]` | Array of `[[controller.repos]]` tables. A repository listed here is mirrored by the controller and jobs for its `url` are pinned to a resolved commit. A repository not listed behaves as before. |
+| `mirror_refresh_interval` | no | `"0"` | Duration `1s` to `365d`, or `"0"` for off. How often configured mirrors are fetched in the background; the default keeps existing profiles unchanged. |
 | `groups` | no | `[]` | Array of `[[controller.groups]]` tables. Each caps the number of concurrent jobs naming the same `--group`. Unnamed groups and jobs without a group are unlimited. |
 
 ### `[[controller.agents]]`
@@ -67,6 +68,8 @@ A token must not work in both scopes. Reusing a hash across the two arrays is re
 | `allow_file_urls` | no | `false` | Test-only. Allows `file://` repository URLs; do not enable it in production. |
 
 Each mirror is a bare repository at `<artifacts_dir>/../mirrors/<name>.git`; the `mirrors` directory is created mode `0700`. A sync fetches the named ref with restricted exact refspecs and is limited to 5 minutes and 10 GiB. The controller fetches with `git` using only the configured transport, no terminal prompts, no system or global config, no hooks and no inherited askpass or command-transport variables. `credential_file` is supplied through a short-lived private askpass helper that is removed after the fetch.
+
+With `mirror_refresh_interval`, a background ticker fetches each configured mirror when its last sync or refresh is older than the interval. A refresh records `refreshed_at` and a scrubbed `refresh_error` per repository; a failure keeps the last successful sync heads. On-demand fetches for jobs and explicit syncs are unchanged.
 
 A job submitted for a configured repository is pinned to the commit its `source.ref` names. The
 mirror fetches that named ref with restricted exact refspecs, never `+refs/*`, so a ref such as

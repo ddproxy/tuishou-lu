@@ -93,6 +93,12 @@ pub struct RepoView {
     pub url: String,
     #[serde(default)]
     pub synced_at: Option<u64>,
+    /// Last scheduled refresh attempt, successful or not.
+    #[serde(default)]
+    pub refreshed_at: Option<u64>,
+    /// Scrubbed error from the last scheduled refresh.
+    #[serde(default)]
+    pub refresh_error: Option<String>,
     #[serde(default)]
     pub heads: BTreeMap<String, String>,
 }
@@ -134,6 +140,9 @@ pub struct StatusView {
     pub nodes_online: u64,
     #[serde(default)]
     pub lease_secs: u64,
+    /// Per-repository mirror sync and scheduled refresh state.
+    #[serde(default)]
+    pub repos: Vec<RepoView>,
     /// Audit enqueue/write failures since the controller started (zero when auditing is off).
     #[serde(default)]
     pub audit_write_errors: u64,

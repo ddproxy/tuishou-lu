@@ -762,6 +762,9 @@ pub struct ControllerConfig {
     /// How long dependents of a failed or cancelled job stay blocked before failing.
     #[serde(default = "default_blocked_dependent_ttl")]
     pub blocked_dependent_ttl: String,
+    /// How often configured mirrors are refreshed; `0` leaves refresh off.
+    #[serde(default = "default_mirror_refresh_interval")]
+    pub mirror_refresh_interval: String,
     /// Operator GET requests allowed per principal in a 60-second window, across all read routes.
     /// Separate from the login failure throttle; exceeding it returns 429 with Retry-After.
     #[serde(default = "default_read_per_minute")]
@@ -786,6 +789,10 @@ fn default_events_subscribers() -> usize {
 
 fn default_blocked_dependent_ttl() -> String {
     "24h".to_owned()
+}
+
+fn default_mirror_refresh_interval() -> String {
+    "0".to_owned()
 }
 
 fn default_lease_secs() -> u64 {
@@ -2005,6 +2012,11 @@ impl ControllerConfig {
             .unwrap_or(DEFAULT_BLOCKED_DEPENDENT_TTL_SECS)
     }
 
+    /// Scheduled mirror refresh interval in seconds; zero means off.
+    pub fn mirror_refresh_interval_secs(&self) -> u64 {
+        parse_duration_secs(&self.mirror_refresh_interval).unwrap_or(0)
+    }
+
     fn validate(&self, has_tls: bool) -> Result<(), ConfigError> {
         let addr: SocketAddr = self.listen.parse().map_err(|_| ConfigError::Invalid {
             table: "[controller]".to_owned(),
@@ -2028,6 +2040,16 @@ impl ControllerConfig {
                 return invalid(
                     "[controller]",
                     "blocked_dependent_ttl must be a duration from 1s to 365d".to_owned(),
+                )
+            }
+        }
+        match parse_duration_secs(&self.mirror_refresh_interval) {
+            Some(secs) if secs <= 365 * 24 * 60 * 60 => {}
+            _ => {
+                return invalid(
+                    "[controller]",
+                    "mirror_refresh_interval must be 0 (off) or a duration from 1s to 365d"
+                        .to_owned(),
                 )
             }
         }
@@ -3530,6 +3552,31 @@ heartbeat_secs = 15
         assert!(a.label_files.is_empty());
         let cfg = Config::parse(&combined()).unwrap();
         assert_eq!(cfg.log.level, "info");
+    }
+
+    #[test]
+    fn mirror_refresh_interval_defaults_off_and_is_validated() {
+        let c = Config::parse(&controller_only())
+            .unwrap()
+            .controller
+            .unwrap();
+        assert_eq!(c.mirror_refresh_interval_secs(), 0);
+        let with_interval = |interval: &str| {
+            controller_only().replace(
+                "\n[[controller.agents]]",
+                &format!("\nmirror_refresh_interval = \"{interval}\"\n[[controller.agents]]"),
+            )
+        };
+        let c = Config::parse(&with_interval("5m"))
+            .unwrap()
+            .controller
+            .unwrap();
+        assert_eq!(c.mirror_refresh_interval_secs(), 300);
+        for bad in ["nope", "999d"] {
+            let (table, reason) = invalid(Config::parse(&with_interval(bad)).unwrap_err());
+            assert_eq!(table, "[controller]");
+            assert!(reason.contains("mirror_refresh_interval"), "{reason}");
+        }
     }
 
     #[test]

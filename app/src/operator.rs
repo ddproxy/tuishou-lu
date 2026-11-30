@@ -2481,6 +2481,25 @@ fn print_status(status: &StatusView) {
         })
         .collect();
     print_table(&["STATE", "COUNT"], rows);
+    if !status.repos.is_empty() {
+        println!();
+        let rows = status
+            .repos
+            .iter()
+            .map(|repo| {
+                vec![
+                    display_field(&repo.name),
+                    optional_time(repo.synced_at),
+                    optional_time(repo.refreshed_at),
+                    repo.refresh_error
+                        .as_deref()
+                        .map(display_field)
+                        .unwrap_or_else(|| "-".to_owned()),
+                ]
+            })
+            .collect();
+        print_table(&["REPO", "SYNCED", "REFRESHED", "ERROR"], rows);
+    }
 }
 
 fn stats_value(value: Option<u64>) -> String {

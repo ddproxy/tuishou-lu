@@ -83,6 +83,7 @@ pub async fn status(
         "nodes_online": counts.nodes_online,
         "providers": providers,
         "lease_secs": state.lease_secs,
+        "repos": state.mirror.infos(),
         "audit_write_errors": state.audit_write_errors(),
         "scope_enabled": state.scope.enabled,
         "scope_max_depth": state.scope.max_depth,

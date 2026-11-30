@@ -83,6 +83,7 @@ fn controller_cfg(db: &str, artifacts_dir: &str) -> ControllerConfig {
         repos: Vec::new(),
         groups: Vec::new(),
         blocked_dependent_ttl: "24h".to_owned(),
+        mirror_refresh_interval: "0".to_owned(),
         read_per_minute: lu_config::DEFAULT_READ_PER_MINUTE,
         events_subscribers: 128,
     }
@@ -2559,6 +2560,32 @@ async fn status_requires_operator_token_and_reports_counts() {
     assert!(status["uptime_secs"].is_u64(), "{body}");
     assert!(status["db_bytes"].is_u64(), "{body}");
     assert!(status["oldest_queued_secs"].is_u64(), "{body}");
+    let _ = srv.shutdown.send(());
+}
+
+#[tokio::test]
+async fn status_reports_scheduled_refresh_per_repository() {
+    let repo_tmp = tempfile::tempdir().unwrap();
+    let (url, _, _) = local_repo(repo_tmp.path());
+    let srv = start_server_with_repos(vec![repo_entry(&url)]).await;
+    let mirror = Arc::clone(&srv.state.mirror);
+    let refreshed = tokio::task::spawn_blocking(move || mirror.refresh(60))
+        .await
+        .unwrap();
+    assert_eq!(refreshed.len(), 1);
+
+    let r = raw_request(srv.addr, &operator_get("/v1/status")).await;
+    assert_eq!(status(&r), 200, "{r}");
+    let body = body_str(&r);
+    let report: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(report["repos"][0]["name"], "local", "{body}");
+    assert_eq!(
+        report["repos"][0]["refreshed_at"].as_i64(),
+        Some(refreshed[0].refreshed_at),
+        "{body}"
+    );
+    assert!(report["repos"][0]["refresh_error"].is_null(), "{body}");
+    assert!(report["repos"][0]["synced_at"].is_i64(), "{body}");
     let _ = srv.shutdown.send(());
 }
 
@@ -6030,11 +6057,7 @@ async fn events_sse_resync_on_gap_and_node_events() {
     // trigger heartbeat
     let hb = heartbeat_json("node-a");
     let poll = poll_with(addr, AGENT_A_TOKEN, &hb).await;
-    assert!(
-        status(&poll) == 200 || status(&poll) == 204,
-        "{}",
-        poll
-    );
+    assert!(status(&poll) == 200 || status(&poll) == 204, "{}", poll);
     let stream = read_sse_chunk(addr, &req, Duration::from_secs(2)).await;
     assert_eq!(status(&stream), 200, "{}", stream);
     assert!(

@@ -26,7 +26,7 @@ Operator clients send an operator token from `LU_TOKEN_FILE` or an operator file
 | `GET /v1/jobs/{id}/artifacts/{name}` | Return one fixed artifact name: `diff.patch`, `run.log` or `report.json` from any job that stored it, including a `failed` job with a partial diff. The file is streamed under its stored cap with `Content-Disposition: attachment` and the hardening headers above; an oversized file is `413 too_large`. An unknown name or an artifact that is not stored is `404`. |
 | `GET /v1/status` | Return a `StatusView`. |
 | `GET /v1/stats?by=&since=&node=` | Return a `StatsReport` aggregating terminal jobs per configured node and for the fleet. Needs the same operator token and login throttle as the other operator reads. `by` is `node` (default), `repo` or `state` and only selects the CLI's table grouping; the JSON report always contains every group. `since` accepts Unix seconds, a `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ` UTC timestamp, or a duration such as `30m`, `1h30m` or `7d` relative to the controller clock; it filters on `finished_at` inclusively. `node` restricts the report to one configured node. A bad `by`, `since` or `node` is `400 bad_request`; an unknown node yields zero-valued rows, not `404`. See [monitoring.md](monitoring.md#node-contribution-statistics) for semantics. |
-| `GET /v1/repos` | Return `{"repos":[{"name","url","synced_at","heads"}]}`. `synced_at` is null before the first sync; `heads` maps up to 20 branch names to commit ids. |
+| `GET /v1/repos` | Return `{"repos":[{"name","url","synced_at","refreshed_at","refresh_error","heads"}]}`. `synced_at` and `refreshed_at` are null before the first sync and refresh; `refresh_error` is a scrubbed message or null. `heads` maps up to 20 branch names to commit ids. |
 | `POST /v1/repos/{name}/sync` | Fetch one configured mirror and return `{"name","heads","synced_at"}`. At most one sync runs at a time and each operator may start 6 per minute; contention or an exhausted budget is `429 rate_limited` with `Retry-After`. An unknown configured name is `404`; a fetch failure is `500` with any credential removed from the message. |
 | `GET /v1/nodes` | Return an array of `NodeView`s with an `ETag`; see [Reads](#reads-validators-summaries-filters-and-budget). |
 | `GET /v1/schedule?at=` | Return scheduling defaults, the current time, the next boundary and every calendar and attachment scope. `at` accepts a Unix second or a civil time such as `2026-06-01T09:00:00Z`; a bad value is `400`. With no `[schedule]` config this returns `{"configured":false,"calendars":[],"attachments":[]}`; the other schedule routes return `404`. |
@@ -380,6 +380,7 @@ A client talking to an older controller that omits `min_disk_free_pct` cannot ju
 | `scope_enabled` | boolean | Whether `[scope] enabled` is on. |
 | `scope_max_depth` | integer | Configured maximum lineage depth. |
 | `scope_max_children_per_job` | integer | Configured direct-child cap. |
+| `repos` | array of `RepoInfo` | Per configured mirror: `name`, `url`, `synced_at`, `refreshed_at`, `refresh_error` and `heads`. Empty when no mirrors are configured. |
 | `scope_max_descendants_per_root` | integer | Configured per-root descendant cap. |
 
 ### StatsReport
@@ -454,7 +455,7 @@ window narrows the counts by design and is not a monotonic counter source.
 
 | Shape | Fields |
 | --- | --- |
-| `RepoInfo` | `name`, `url`, `synced_at` (integer or null), `heads` (up to 20 branch names mapped to commit ids). |
+| `RepoInfo` | `name`, `url`, `synced_at` and `refreshed_at` (integer or null), `refresh_error` (scrubbed string or null), `heads` (up to 20 branch names mapped to commit ids). |
 | `SyncResult` | `name`, `heads`, `synced_at` (integer). |
 
 ### Node stats

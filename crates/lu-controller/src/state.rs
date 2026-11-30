@@ -135,6 +135,8 @@ pub struct AppState {
     /// Cap applied when generating a base pack.
     pub max_pack_bytes: usize,
     pub mirror: Arc<Mirror>,
+    /// Scheduled mirror refresh interval in seconds; zero means no refresh ticks.
+    pub mirror_refresh_interval_secs: u64,
     pub lease_secs: u64,
     pub recovery_grace_secs: u64,
     pub provider_cooldown_secs: u64,
@@ -308,6 +310,7 @@ impl AppState {
             repo_providers,
             max_pack_bytes: lu_staging::PACK_CAP_BYTES,
             mirror,
+            mirror_refresh_interval_secs: cfg.mirror_refresh_interval_secs(),
             lease_secs,
             recovery_grace_secs: cfg.recovery_grace_secs,
             provider_cooldown_secs: cfg.provider_cooldown_secs,

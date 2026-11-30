@@ -258,13 +258,27 @@ pub struct RepoInfo {
     pub name: String,
     pub url: String,
     pub synced_at: Option<i64>,
+    /// Last scheduled refresh attempt, successful or not.
+    pub refreshed_at: Option<i64>,
+    /// Scrubbed error from the last scheduled refresh, if it failed.
+    pub refresh_error: Option<String>,
     pub heads: BTreeMap<String, String>,
+}
+
+/// The outcome of one scheduled refresh attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefreshStatus {
+    pub name: String,
+    pub refreshed_at: i64,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct RepoState {
     synced_at: Option<i64>,
     heads: BTreeMap<String, String>,
+    refreshed_at: Option<i64>,
+    refresh_error: Option<String>,
 }
 
 /// All configured mirrors, rooted at `<artifacts_dir>/../mirrors`.
@@ -381,6 +395,8 @@ impl Mirror {
                     name: repo.name.clone(),
                     url: repo.url.clone(),
                     synced_at: known.synced_at,
+                    refreshed_at: known.refreshed_at,
+                    refresh_error: known.refresh_error,
                     heads: known.heads,
                 }
             })
@@ -399,6 +415,45 @@ impl Mirror {
             .clone();
         let _guard = self.lock_sync();
         self.sync_locked(&repo)
+    }
+
+    /// Refreshes every repository whose last sync or refresh attempt is older than the interval.
+    /// An interval of zero leaves scheduled refresh off.
+    pub fn refresh(&self, interval_secs: u64) -> Vec<RefreshStatus> {
+        if interval_secs == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for repo in self.repos.clone() {
+            if !self.refresh_due(&repo.name, interval_secs) {
+                continue;
+            }
+            let _guard = self.lock_sync();
+            if !self.refresh_due(&repo.name, interval_secs) {
+                continue;
+            }
+            let result = self.sync_locked(&repo);
+            let refreshed_at = now_unix();
+            let error = result.err().map(|e| bounded_error(&e.to_string()));
+            let mut state = self.state();
+            let entry = state.entry(repo.name.clone()).or_default();
+            entry.refreshed_at = Some(refreshed_at);
+            entry.refresh_error = error.clone();
+            out.push(RefreshStatus {
+                name: repo.name.clone(),
+                refreshed_at,
+                error,
+            });
+        }
+        out
+    }
+
+    fn refresh_due(&self, name: &str, interval_secs: u64) -> bool {
+        let state = self.state();
+        let last = state
+            .get(name)
+            .and_then(|known| known.refreshed_at.max(known.synced_at));
+        last.is_none_or(|at| now_unix().saturating_sub(at) as u64 >= interval_secs)
     }
 
     /// Resolves a ref against the mirror without fetching.
@@ -675,13 +730,10 @@ impl Mirror {
         }
         let heads = branch_heads(&path, repo)?;
         let synced_at = now_unix();
-        self.state().insert(
-            repo.name.clone(),
-            RepoState {
-                synced_at: Some(synced_at),
-                heads: heads.clone(),
-            },
-        );
+        let mut state = self.state();
+        let entry = state.entry(repo.name.clone()).or_default();
+        entry.synced_at = Some(synced_at);
+        entry.heads = heads.clone();
         Ok(SyncResult {
             name: repo.name.clone(),
             heads,
@@ -1018,6 +1070,17 @@ fn run_with_timeout(cmd: &mut Command) -> Result<FetchOutput, MirrorError> {
     }
 }
 
+/// Keeps a stored refresh error short enough for a status response.
+fn bounded_error(text: &str) -> String {
+    let mut chars = text.chars();
+    let short: String = chars.by_ref().take(256).collect();
+    if chars.next().is_some() {
+        format!("{short}…")
+    } else {
+        short
+    }
+}
+
 fn trim_error(text: &str) -> String {
     let text = text.trim();
     match text.char_indices().nth(2048) {
@@ -1274,6 +1337,75 @@ mod tests {
         assert_eq!(mirror.resolve("local", "v1"), Some(first.clone()));
         assert_eq!(mirror.resolve("local", &first), Some(first.clone()));
         assert_eq!(mirror.resolve("local", "missing"), None);
+    }
+
+    #[test]
+    fn scheduled_refresh_syncs_due_repositories_and_records_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (url, _, second) = local_repo(tmp.path());
+        let (_dir, mirror) = mirror(vec![repo_config(&url)]);
+
+        let first = mirror.refresh(60);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].name, "local");
+        assert!(first[0].error.is_none(), "{first:?}");
+        assert!(first[0].refreshed_at > 0);
+        assert!(mirror.refresh(60).is_empty(), "a fresh mirror is not due");
+        let info = &mirror.infos()[0];
+        assert_eq!(info.synced_at, Some(first[0].refreshed_at));
+        assert_eq!(info.refreshed_at, Some(first[0].refreshed_at));
+        assert!(info.refresh_error.is_none(), "{info:?}");
+        assert_eq!(info.heads.get("main"), Some(&second));
+    }
+
+    #[test]
+    fn scheduled_refresh_off_fetches_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (url, _, _) = local_repo(tmp.path());
+        let (_dir, mirror) = mirror(vec![repo_config(&url)]);
+        assert!(mirror.refresh(0).is_empty());
+        assert!(!mirror.mirror_path("local").exists());
+    }
+
+    #[test]
+    fn scheduled_refresh_with_a_private_local_credential_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (url, _, second) = local_repo(&tmp.path().join("upstream"));
+        let credential_path = tmp.path().join("credential");
+        // Synthetic placeholder: exercises credential-file handling, not a real secret.
+        let marker = "local-demo-user:local-demo-placeholder";
+        std::fs::write(&credential_path, format!("{marker}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&credential_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+
+        let mut config = repo_config(&url);
+        config.credential_file = Some(credential_path.display().to_string());
+        let artifacts = tmp.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let mirror = Mirror::new(vec![config], &artifacts).unwrap();
+
+        let statuses = mirror.refresh(60);
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        assert!(statuses[0].error.is_none(), "{statuses:?}");
+        let info = &mirror.infos()[0];
+        assert_eq!(info.heads.get("main"), Some(&second));
+        assert!(info.refresh_error.is_none(), "{info:?}");
+        let rendered = format!("{info:?}");
+        assert!(!rendered.contains(marker), "{rendered}");
+        assert!(!rendered.contains("local-demo-placeholder"), "{rendered}");
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path().join("mirrors"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".askpass-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "askpass helper left behind: {leftovers:?}"
+        );
     }
 
     #[test]
