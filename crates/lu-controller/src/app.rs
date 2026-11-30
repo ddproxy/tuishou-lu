@@ -458,11 +458,41 @@ pub async fn maintenance_tick(state: &Arc<AppState>) {
     }
 }
 
+/// Runs one scheduled refresh pass. A busy sync slot defers the pass to the next tick.
+async fn refresh_mirrors(state: &Arc<AppState>) {
+    let Ok(slot) = Arc::clone(&state.sync_slots).try_acquire_owned() else {
+        return;
+    };
+    let mirror = Arc::clone(&state.mirror);
+    let interval = state.mirror_refresh_interval_secs;
+    let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        mirror.refresh(interval)
+    })
+    .await;
+    match result {
+        Ok(statuses) => {
+            for status in statuses {
+                if let Some(error) = status.error {
+                    tracing::warn!(repo = %status.name, %error, "scheduled mirror refresh failed");
+                } else {
+                    tracing::debug!(repo = %status.name, at = status.refreshed_at, "refreshed mirror");
+                }
+            }
+        }
+        Err(error) => tracing::warn!(%error, "mirror refresh task failed"),
+    }
+}
+
 pub async fn run_background(state: Arc<AppState>, shutdown: impl Future<Output = ()>) {
     let interval = std::time::Duration::from_secs(background_interval_secs(state.lease_secs));
+    let refresh_secs = state.mirror_refresh_interval_secs;
+    let refresh_enabled = refresh_secs > 0;
     tokio::pin!(shutdown);
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut refresh_ticker = tokio::time::interval(Duration::from_secs(refresh_secs.max(1)));
+    refresh_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         // Re-arm from the boundary recorded by the last tick. A clock fault clears that value and
         // the next maintenance tick recomputes it from the corrected wall time.
@@ -481,6 +511,9 @@ pub async fn run_background(state: Arc<AppState>, shutdown: impl Future<Output =
             }
             _ = tokio::time::sleep(wake) => {
                 maintenance_tick(&state).await;
+            }
+            _ = refresh_ticker.tick(), if refresh_enabled => {
+                refresh_mirrors(&state).await;
             }
         }
     }
@@ -660,6 +693,7 @@ mod tests {
             repos: Vec::new(),
             groups: Vec::new(),
             blocked_dependent_ttl: "24h".to_owned(),
+            mirror_refresh_interval: "0".to_owned(),
             read_per_minute: lu_config::DEFAULT_READ_PER_MINUTE,
             events_subscribers: 128,
         };

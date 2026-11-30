@@ -26,6 +26,8 @@ versioning.
 - Private local state records one harness so an agent restart can adopt it.
 - An adopted harness resumes log upload, heartbeats and completion under its original epoch.
 - A transient systemd scope contains the harness when a manager is available.
+- `[controller] mirror_refresh_interval` (default `"0"`) refreshes configured mirrors in the background.
+- `/v1/status` and `lu status` report per-repository `refreshed_at` and `refresh_error`.
 
 ### Changed
 
@@ -37,6 +39,7 @@ versioning.
 - No wire or store-schema change.
 - Breaking: node load on `/metrics` is a floating-point gauge.
 - No store-schema change.
+- No store-schema change; status adds additive repository refresh fields.
 - Breaking: `[agent] harness` is now a parse-only compatibility alias with no effect.
 - Breaking: removed `[agent] opencode_server`; set `[agent.harness_profiles.opencode].server`.
 - Breaking: removed `[agent] opencode_password_file` and its password injection; use profile `secret_env`.

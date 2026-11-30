@@ -240,6 +240,7 @@ fn controller_config(source_url: &str, db: &Path, artifacts: &Path) -> Controlle
         }],
         groups: Vec::new(),
         blocked_dependent_ttl: "24h".to_owned(),
+        mirror_refresh_interval: "0".to_owned(),
         read_per_minute: lu_config::DEFAULT_READ_PER_MINUTE,
         events_subscribers: 128,
     }

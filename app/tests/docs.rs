@@ -423,3 +423,15 @@ fn documented_failure_result_and_retry_steering_match_code() {
         assert!(changelog.contains(term), "changelog omits {term}");
     }
 }
+
+#[test]
+fn documented_mirror_refresh_contract_matches_code() {
+    let config = read("docs/config.md");
+    let api = read("docs/api.md");
+    assert!(config.contains("| `mirror_refresh_interval` | no | `\"0\"` |"));
+    assert!(config.contains("`1s` to `365d`"));
+    assert!(api.contains("| `repos` | array of `RepoInfo` |"));
+    for field in ["`refreshed_at`", "`refresh_error`"] {
+        assert!(api.contains(field), "api docs omit {field}");
+    }
+}
