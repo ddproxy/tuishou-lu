@@ -209,6 +209,7 @@ mod tests {
             groups: Vec::new(),
             blocked_dependent_ttl: "24h".to_owned(),
             read_per_minute: lu_config::DEFAULT_READ_PER_MINUTE,
+            events_subscribers: 128,
         };
         let store = Arc::new(CountingStore {
             lists: AtomicU64::new(0),

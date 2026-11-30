@@ -107,6 +107,8 @@ pub struct AppState {
     /// Per-operator budget for GET routes, from `[controller] read_per_minute`.
     pub read_limiter: Arc<TokenLimiter>,
     pub read_per_minute: usize,
+    /// Live event stream for operator subscribers.
+    pub events: Arc<crate::events::EventBus>,
     /// The SQLite file, for size reporting and diagnostics.
     pub db_path: PathBuf,
     pub started: Instant,
@@ -118,7 +120,7 @@ pub struct AppState {
     pub stuck_stopped_retry_total: AtomicU64,
     /// Jobs completed `done` with unmet expectations in suspect mode.
     pub expect_failed_total: AtomicU64,
-    pub auth: AuthConfig,
+    pub auth: RwLock<AuthConfig>,
     pub throttle: LoginThrottle,
     pub waiters: Arc<Waiters>,
     /// The latest host and job stats from each node's heartbeat. Deliberately in memory only.
@@ -288,6 +290,7 @@ impl AppState {
             pack_limiter: Arc::new(TokenLimiter::new()),
             read_limiter: Arc::new(TokenLimiter::new()),
             read_per_minute: cfg.read_per_minute,
+            events: Arc::new(crate::events::EventBus::new(cfg.events_subscribers)),
             db_path: PathBuf::from(&cfg.db),
             started: Instant::now(),
             recovered_on_boot: AtomicU64::new(0),
@@ -295,7 +298,7 @@ impl AppState {
             expect_failed_total: AtomicU64::new(0),
             stuck_stopped_cancel_total: AtomicU64::new(0),
             stuck_stopped_retry_total: AtomicU64::new(0),
-            auth,
+            auth: RwLock::new(auth),
             throttle,
             waiters: Arc::new(Waiters::new()),
             stats: Mutex::new(HashMap::new()),
@@ -513,6 +516,65 @@ impl AppState {
             .collect();
         out.sort();
         out
+    }
+
+    /// Publishes a controller event to operator event subscribers.
+    pub fn publish_event(&self, event: &str, data: serde_json::Value) -> u64 {
+        self.events.publish(event, data)
+    }
+
+    /// Publishes a job state change event.
+    pub fn publish_job(&self, rec: &lu_store::JobRecord) {
+        let data = serde_json::json!({
+            "id": rec.id.to_string(),
+            "state": rec.state.as_str(),
+            "version": rec.version.max(0) as u64,
+            "updated_at": u64::try_from(rec.updated_at).unwrap_or(0),
+            "created_at": u64::try_from(rec.created_at).unwrap_or(0),
+            "attempt": rec.attempt,
+            "node": rec.node.as_ref().map(|n| n.as_str()),
+            "failure_class": rec.failure_class.as_ref().map(|c| c.as_str()),
+            "failure_reason": rec.failure_reason.as_ref().map(|r| r.as_str()),
+            "cancel_requested": rec.cancel_requested,
+        });
+        self.events.publish("job", data);
+    }
+
+    /// Publishes a node state change event.
+    pub fn publish_node(&self, view: &lu_proto::NodeView) {
+        let data = serde_json::to_value(view).unwrap_or(serde_json::Value::Null);
+        self.events.publish("node", data);
+    }
+
+    /// Publishes a node state change event by fetching the current node record.
+    pub async fn publish_node_by_name(&self, name: &lu_proto::NodeName) {
+        let store = Arc::clone(&self.store);
+        let stats = self
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .cloned();
+        let min_disk_free_pct = self.dispatch_limits.min_disk_free_pct;
+        let lease_ms = self.lease_ms;
+        let node_name = name.clone();
+        let now = crate::time::now();
+        let built = tokio::task::spawn_blocking(move || {
+            let nodes = store.nodes(now, lease_ms).ok()?;
+            let node = nodes.into_iter().find(|n| n.name == node_name)?;
+            let cordons = store.cordons(Some(&node_name)).ok()?;
+            Some((node, cordons))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((node, cordons)) = built else {
+            return;
+        };
+        let views = crate::routes::operator::cordon_views(&cordons, now);
+        let view =
+            crate::routes::operator::node_view(&node, stats.as_ref(), views, min_disk_free_pct);
+        self.publish_node(&view);
     }
 
     /// Installs the audit writer. A second call is ignored; auditing is configured once.

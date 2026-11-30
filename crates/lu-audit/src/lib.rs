@@ -73,6 +73,8 @@ pub enum Event {
     DeadlineMissed,
     /// A validated schedule was installed from the controller config.
     ScheduleReload,
+    /// A token was revoked from the in-memory auth store. `data.target` is the token name.
+    TokenRevoked,
     /// A dry run inspected a mutation without changing state. `data.outcome` is `dry_run`.
     MutationDryRun,
     /// A stored idempotency result was replayed. `data.outcome` is `replayed`.
@@ -110,6 +112,7 @@ impl Event {
             Self::RepoSync => "repo_sync",
             Self::DeadlineMissed => "deadline_missed",
             Self::ScheduleReload => "schedule_reload",
+            Self::TokenRevoked => "token_revoked",
             Self::MutationDryRun => "mutation_dry_run",
             Self::MutationReplay => "mutation_replay",
             Self::MutationPreconditionFailed => "mutation_precondition_failed",

@@ -2,7 +2,7 @@
 
 The controller serves JSON over HTTPS; plain HTTP is accepted only on loopback. Routes use `Authorization: Bearer <token>` except `GET /v1/health` and `POST /v1/intake/<source>`, which is authenticated by a per-source HMAC signature instead. Tokens have `operator` or `agent` scope; an agent token is bound to one node name. Missing, unknown and wrong-scope tokens get `401 unauthorized` with `WWW-Authenticate: Bearer`, unless the peer is auth-throttled; throttled requests get `429 rate_limited` with `Retry-After`. A valid agent token used for another node's job or heartbeat gets `403 forbidden`. JSON bodies are capped at 1 MiB, log chunks at 64 KiB plus framing, diffs at 10 MiB plus framing and reports at 1 MiB plus framing. Errors are `{"error":"<code>","message":"<text>"}` with an optional `length` field (for example, a log-offset conflict) and, for `limit_exceeded`, a `limit` field naming the cap. Codes are `bad_request`, `unauthorized`, `forbidden`, `not_found`, `unprocessable`, `conflict`, `stale_epoch`, `precondition_failed` (HTTP `412`), `idempotency_conflict` (HTTP `422`), `too_large`, `rate_limited`, `limit_exceeded` (HTTP `429`) and `internal`. Expensive mirror syncs and base packs are capped per authenticated principal and return `429 rate_limited` when the budget or concurrency slot is unavailable. Connections that go quiet for 120 seconds, including a client that stops reading a response, are closed. Times in JSON are integer Unix seconds. Job ids are 26-character Crockford base32 strings. Request bodies reject unknown fields. Every response carries `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`; log and artifact responses also carry `Content-Disposition: attachment`. Wrong-token failures and requests with no token are counted in separate per-address buckets; see [security.md](security.md#throttling).
 
-Agents poll; the controller has no push channel. Lease expiry uses the controller's monotonic clock.
+Agents poll for work. Operators can stream job and node state changes over `GET /v1/events` (SSE); see [Events](#events-sse). Lease expiry uses the controller's monotonic clock.
 
 Operator clients send an operator token from `LU_TOKEN_FILE` or an operator file (`$XDG_CONFIG_HOME/lu/operator.toml`, `~/.config/lu/operator.toml` or `/etc/lu/operator.toml`). An agent token on an operator route gets `401`; `--config` is not an operator credential source.
 
@@ -39,6 +39,8 @@ Operator clients send an operator token from `LU_TOKEN_FILE` or an operator file
 | `POST /v1/nodes/{name}/workspaces/clean?all=true` or `?job=<job-id>` | Queue a `clean_workspaces` event for the node's agent. Pass exactly one selector; unknown query keys, a malformed id, or both/neither selectors are `400`. A node that has never heartbeated is `404`. Returns `{"queued":1,"refused_running":0,"missing":0}`; `queued: 1` means one request was queued, not one tree deleted, because the agent decides which workspaces are eligible on its next poll. Running workspaces are refused there. |
 | `POST /v1/nodes/{name}/uncordon` body optional `{"provider":"<name>"}` | Clear one provider cordon, or every cordon on the node with an empty body. An unknown node is `404`. Returns `{"removed":["<provider>",…]}` with the providers actually removed. |
 | `PUT /v1/groups/{name}/limit` body `{"max_running":N}` | Set a runtime concurrency cap for the named group. `N` is `1` to `64`; an invalid group or value is `400`, and an unknown body key is `422`. Returns `{"group":"<name>","max_running":N}`. The cap also applies to a group with no `[[controller.groups]]` entry. Caps live in controller memory and return to configured values on restart. |
+| `POST /v1/tokens/{name}/revoke` | Revoke an agent or operator token by name. Takes effect on the next request; the on-disk config is unchanged. An empty body is required. Returns `{"name":"<name>","revoked":<count>}`. An unknown name is `404`. |
+| `GET /v1/events` | Stream job and node state changes as SSE. Operator scope. Resumable with `Last-Event-ID`. See [Events](#events-sse). |
 | `GET /metrics` | Return Prometheus text with `Content-Type: text/plain; version=0.0.4; charset=utf-8`. It needs an operator token. Series are listed in [monitoring.md](monitoring.md#series). |
 | `GET /v1/health` | Return `{"ok":true,"version":"…","db":"ok"}` without authentication. The DB probe behind `db` is single-flight and cached for up to 5 seconds, including failures; a failed probe returns `500 internal` until a later probe succeeds. |
 
@@ -90,6 +92,29 @@ Approval and rejection require a job in `draft`; a job in another state, includi
 `blocked`; other states get `409 conflict`. An unknown id is `404 not_found`. Draft routes accept
 only an operator token and return the same `JobView` shape as other jobs. The operator-only MCP read
 tool `lu_drafts` reads the draft inventory; job-scoped agent paths cannot see drafts.
+
+### Events (SSE)
+
+`GET /v1/events` streams job and node state changes as `text/event-stream`. It requires an operator token and the same read budget as other operator GET routes. The connection stays open; the controller sends `event: heartbeat` comments every 15 seconds while idle.
+
+Each event has an `id` and a JSON `data` payload. `event: job` carries a job summary (`id`, `state`, `version`, `updated_at`, `created_at`, `attempt`, `node`, `failure_class`, `failure_reason`, `cancel_requested`). `event: node` carries a `NodeView`. If replay cannot continue from `Last-Event-ID` because the in-memory ring no longer holds that id, the controller sends `event: resync` with `{"reason":"gap"}` and continues with live events.
+
+The ring is bounded and in-memory; on restart or overflow, reconnect and rebuild state from the read routes. Concurrent subscribers are capped by `[controller] events_subscribers` (default `128`, max `1024`); excess connections get `503 unavailable`.
+
+Example:
+
+```sh
+curl -NsS -H "Authorization: Bearer $LU_TOKEN" \
+  https://controller.example/v1/events
+```
+
+Resume from the last received id:
+
+```sh
+curl -NsS -H "Authorization: Bearer $LU_TOKEN" \
+  -H "Last-Event-ID: 42" \
+  https://controller.example/v1/events
+```
 
 ## Intake
 

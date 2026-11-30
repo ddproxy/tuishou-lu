@@ -1568,6 +1568,36 @@ async fn uncordon_sends_the_optional_provider_and_prints_what_was_removed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_token_prints_the_revoked_name() {
+    let server = start(move |record| {
+        if record.path == "/v1/tokens/ops/revoke" {
+            Reply::json(&json!({"name": "ops", "revoked": 1}))
+        } else {
+            Reply::status(404)
+        }
+    })
+    .await;
+    let dir = scratch("revoke-token");
+    let token = write_token(&dir, "operator.token", TOKEN);
+    let envs = env_for(&server, &token);
+
+    let output = run_with_env(&["revoke-token", "ops"], &envs, None, &dir);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "revoked ops (1)");
+
+    let output = run_with_env(&["--json", "revoke-token", "ops"], &envs, None, &dir);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), r#"{"name":"ops","revoked":1}"#);
+
+    let records = server.records.lock().unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].method, "POST");
+    assert_eq!(records[0].path, "/v1/tokens/ops/revoke");
+    drop(records);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_prints_a_summary_and_json_prints_the_raw_body() {
     let body = json!({
         "version": "0.1.10",

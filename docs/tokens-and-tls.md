@@ -116,9 +116,11 @@ For a token:
 
 1. Generate a new value and hash it as above.
 2. Add or replace its `token_sha256` in the controller config. Hashes must remain unique. To
-   overlap old and new clients, keep both hashes for a while; remove the old hash to revoke it.
-3. Restart the controller; token config is not reloaded in place. The schedule-only reload route
-   does not re-read token hashes.
+   overlap old and new clients, keep both hashes for a while.
+3. To revoke a token immediately, run `lu revoke-token <name>` (or `POST /v1/tokens/{name}/revoke`).
+   Revocation takes effect on the next request; it changes the in-memory auth store only. Remove the
+   hash from config and restart the controller to make the change durable. Token config is not
+   reloaded in place; the schedule-only reload route does not re-read token hashes.
 4. Replace the token file on the agent or operator host. Restart `ting` so it re-reads its
    file; operator commands read the file at each invocation.
 5. Verify with `lu status` (operator scope) and `lu nodes` (agent heartbeats).

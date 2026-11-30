@@ -532,6 +532,7 @@ fn result_label(code: ErrorCode) -> &'static str {
         ErrorCode::Unauthorized => "unauthorized",
         ErrorCode::Forbidden => "forbidden",
         ErrorCode::RateLimited => "rate_limited",
+        ErrorCode::Unavailable => "unavailable",
         ErrorCode::Internal => "internal",
     }
 }
@@ -745,6 +746,7 @@ fn limit_message(error: &ApiError) -> String {
         ErrorCode::Unprocessable => "unprocessable".to_owned(),
         ErrorCode::TooLarge => "too large".to_owned(),
         ErrorCode::RateLimited => "rate limited".to_owned(),
+        ErrorCode::Unavailable => "unavailable".to_owned(),
         ErrorCode::Internal => "internal error".to_owned(),
     }
 }

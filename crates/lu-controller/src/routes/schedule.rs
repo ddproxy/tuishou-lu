@@ -464,7 +464,12 @@ pub async fn reload(
         Ok(operator) => operator,
         Err(error) => return with_version(error.into_response()),
     };
-    if !state.auth.can_schedule(&operator) {
+    if !state
+        .auth
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .can_schedule(&operator)
+    {
         return with_version(ApiError::forbidden("schedule permission required").into_response());
     }
     if let Err(error) = star_if_match(&state, &headers, "schedule_reload", &operator) {

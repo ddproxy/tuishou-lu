@@ -3,6 +3,7 @@
 pub mod app;
 pub mod auth;
 pub mod error;
+pub mod events;
 pub mod intake;
 pub mod limits;
 pub mod mirror;

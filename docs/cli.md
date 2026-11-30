@@ -58,6 +58,7 @@ supported). The full command and flag table is in the [README](../README.md#comm
 | `lu cancel` | `lu cancel 01AR... --keep-dependents` | Request cancellation. |
 | `lu nodes`, `lu node` | `lu node node-a --workspaces` | Node state, stats, cordons and workspaces. |
 | `lu drain`, `lu undrain`, `lu uncordon` | `lu uncordon node-a peer-a` | Change dispatch state; see [Dispatch](dispatch.md#cordons). |
+| `lu revoke-token` | `lu revoke-token ops` | Revoke a token by name; takes effect on the next request. |
 | `lu repos`, `lu sync` | `lu sync app` | List or refresh controller repository mirrors. |
 | `lu backup`, `lu restore` | `lu backup --out /var/backups/lu/lu.db` | Database snapshot and install; see [Operations](operations.md#backup-and-restore). |
 | `lu mcp` | `lu mcp` | MCP server over stdio; see [MCP server](#mcp-server). |

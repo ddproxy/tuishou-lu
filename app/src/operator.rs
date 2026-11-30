@@ -606,6 +606,12 @@ pub struct UncordonArgs {
     pub provider: Option<String>,
 }
 
+#[derive(Debug, clap::Args)]
+pub struct RevokeTokenArgs {
+    /// Token name as configured in `[[controller.agents]]` or `[[controller.operators]]`.
+    pub name: String,
+}
+
 pub async fn submit(args: SubmitArgs, config: &Path, json: bool) -> ExitCode {
     finish(submit_inner(args, config, json).await)
 }
@@ -696,6 +702,10 @@ pub async fn undrain(args: NodeTargetArgs, config: &Path, json: bool) -> ExitCod
 
 pub async fn uncordon(args: UncordonArgs, config: &Path, json: bool) -> ExitCode {
     finish(uncordon_inner(args, config, json).await)
+}
+
+pub async fn revoke_token(args: RevokeTokenArgs, config: &Path, json: bool) -> ExitCode {
+    finish(revoke_token_inner(args, config, json).await)
 }
 
 async fn submit_inner(args: SubmitArgs, config: &Path, json: bool) -> Result<ExitCode, String> {
@@ -1965,6 +1975,33 @@ async fn uncordon_inner(args: UncordonArgs, config: &Path, json: bool) -> Result
         }
         Err(ApiError::NotFound) => Err(format!("node '{}' not found", args.node.as_str())),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+async fn revoke_token_inner(
+    args: RevokeTokenArgs,
+    config: &Path,
+    json: bool,
+) -> Result<ExitCode, String> {
+    let client = connect(config)?;
+    if json {
+        match client.revoke_token_raw(&args.name).await {
+            Ok(raw) => {
+                print_raw(&raw);
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(ApiError::NotFound) => Err(format!("token '{}' not found", args.name)),
+            Err(error) => Err(error.to_string()),
+        }
+    } else {
+        match client.revoke_token(&args.name).await {
+            Ok((name, revoked)) => {
+                println!("revoked {name} ({revoked})");
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(ApiError::NotFound) => Err(format!("token '{}' not found", args.name)),
+            Err(error) => Err(error.to_string()),
+        }
     }
 }
 

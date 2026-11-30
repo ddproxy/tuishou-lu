@@ -285,6 +285,7 @@ Global flags: `--config <path>` (default `lu.toml`), `--json` (print the raw con
 | `lu uncordon <node> [<provider>]` | Clear one provider cordon, or every cordon on the node when the provider is omitted. |
 | `lu drain <node>` | Stop assigning new jobs to a node. The node must have heartbeated at least once. |
 | `lu undrain <node>` | Allow a drained node to take jobs again. The node must have heartbeated at least once. |
+| `lu revoke-token <name>` | Revoke an agent or operator token by name. Takes effect on the next request. |
 
 Operator connection settings come from `LU_URL` with `LU_TOKEN_FILE` and optional `LU_CA_FILE`, or from the first existing operator file at `$XDG_CONFIG_HOME/lu/operator.toml` (or `~/.config/lu/operator.toml`) or `/etc/lu/operator.toml`. An operator file uses `url`, `token_file` and optional `ca_file`; a leading `~/` is expanded. The token file must be private (mode `0600` or tighter) and hold an operator token. `--config` supplies controller or agent settings only: an agent token gets `401` on operator routes, so operator commands never read `[agent].token_file`.
 
@@ -330,7 +331,7 @@ Write tools: `lu_submit`, `lu_submit_many`, `lu_submit_batch`, `lu_cancel`, `lu_
 | Restore | Stop the controller, then `lu restore <file>`; the previous database is renamed with a timestamp. |
 | Upgrade | Drain the nodes, update the controller first (schema migrates forward), then replace each agent binary; see [Upgrade](docs/operations.md#upgrade). |
 | Rollback | Restore the dated pre-upgrade database copy with the older binary. Never run an older controller on a migrated database; see [Compatibility](docs/compatibility.md). |
-| Change config or secrets | Restart the affected process; there is no live reload. |
+| Change config or secrets | Restart the affected process; token revocation takes effect on the next request. |
 | Node maintenance | See [Updating a node](#updating-a-node) and [Adding a node safely](docs/operations.md#node-onboarding). |
 
 Common failures, with the exact message and fix:

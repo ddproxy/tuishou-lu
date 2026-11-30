@@ -126,6 +126,7 @@ pub async fn drain(
         return with_version(e.into_response());
     }
     let actor = node.as_str().to_owned();
+    let node_name = node.clone();
     let store = Arc::clone(&state.store);
     let result = tokio::task::spawn_blocking(move || store.set_agent_drain(&node)).await;
     match result {
@@ -139,6 +140,7 @@ pub async fn drain(
                     .bool(Field::State, true)
                     .text(Field::Source, "agent"),
             );
+            state.publish_node_by_name(&node_name).await;
             state.waiters.notify_work();
             with_version(json_ok(StatusCode::OK, &json!({})))
         }
@@ -166,6 +168,7 @@ pub async fn undrain(
         return with_version(e.into_response());
     }
     let actor = node.as_str().to_owned();
+    let node_name = node.clone();
     let store = Arc::clone(&state.store);
     let result = tokio::task::spawn_blocking(move || store.clear_agent_drain(&node)).await;
     match result {
@@ -179,6 +182,7 @@ pub async fn undrain(
                     .bool(Field::State, false)
                     .text(Field::Source, "agent"),
             );
+            state.publish_node_by_name(&node_name).await;
             state.waiters.notify_work();
             with_version(json_ok(StatusCode::OK, &json!({})))
         }
@@ -304,6 +308,7 @@ pub async fn poll(
         if let Ok(Err(e)) = hb_res {
             return with_version(store_err(e).into_response());
         }
+        state.publish_node_by_name(&node).await;
 
         // collect events: cancels and maybe assignment
         let cancels = {
@@ -359,6 +364,15 @@ pub async fn poll(
                     .text(Field::Provider, a.provider.as_deref().unwrap_or("any"))
                     .text(Field::Model, a.model.as_deref().unwrap_or("")),
             );
+            if let Ok(Ok(rec)) = tokio::task::spawn_blocking({
+                let store = Arc::clone(&state.store);
+                let jid = a.job_id.clone();
+                move || store.get_job(&jid)
+            })
+            .await
+            {
+                state.publish_job(&rec);
+            }
             let mut event = json!({
                 "kind":"assign",
                 "job_id": a.job_id.to_string(),
@@ -482,6 +496,7 @@ pub async fn start_job(
                     .unsigned(Field::Attempt, u64::from(rec.attempt))
                     .unsigned(Field::Epoch, body.epoch),
             );
+            state.publish_job(&rec);
             state.waiters.notify_job(rec.id.as_ref());
             state.waiters.notify_work();
             with_version(json_ok(
@@ -1063,6 +1078,7 @@ pub async fn complete_job(
                         .unsigned(Field::CordonMs, cordon_ms),
                 );
             }
+            state.publish_job(&rec);
             state.waiters.notify_job(rec.id.as_ref());
             state.waiters.notify_work();
             with_version(json_ok(
@@ -2003,6 +2019,7 @@ mod poll_renewal_tests {
             groups: Vec::new(),
             blocked_dependent_ttl: "24h".to_owned(),
             read_per_minute: lu_config::DEFAULT_READ_PER_MINUTE,
+            events_subscribers: 128,
         };
         let state = Arc::new(AppState::from_config(&cfg, store.clone()).unwrap());
         let body = json!({"heartbeat": {"node": "node-a", "harness": "idle", "providers": []}, "wait_secs": 0}).to_string();
@@ -2062,6 +2079,7 @@ mod poll_renewal_tests {
             groups: Vec::new(),
             blocked_dependent_ttl: "24h".to_owned(),
             read_per_minute: lu_config::DEFAULT_READ_PER_MINUTE,
+            events_subscribers: 128,
         };
         let state = Arc::new(AppState::from_config(&cfg, store).unwrap());
         let dir = tmp.path().join("artifacts").join(job_id.to_string());

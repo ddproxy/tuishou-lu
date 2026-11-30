@@ -739,6 +739,41 @@ impl Client {
         Ok(view.max_running)
     }
 
+    /// Revokes an agent or operator token by name. Takes effect on the next request.
+    pub async fn revoke_token(&self, name: &str) -> Result<(String, u64)> {
+        let route = format!("v1/tokens/{name}/revoke");
+        let reply = self
+            .send(Method::POST, &route, None, &[], &[], false)
+            .await?;
+        let reply = self.success(reply)?;
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RevokeTokenReply {
+            name: String,
+            revoked: u64,
+        }
+        let view: RevokeTokenReply =
+            serde_json::from_slice(&reply.body).map_err(|error| ApiError::Decode {
+                message: format!("could not decode the revoke reply: {error}"),
+            })?;
+        if view.name != name {
+            return Err(ApiError::Decode {
+                message: "revoke reply did not match the request".to_owned(),
+            });
+        }
+        Ok((view.name, view.revoked))
+    }
+
+    /// The raw revoke response.
+    pub async fn revoke_token_raw(&self, name: &str) -> Result<String> {
+        let route = format!("v1/tokens/{name}/revoke");
+        let reply = self
+            .send(Method::POST, &route, None, &[], &[], false)
+            .await?;
+        let reply = self.success(reply)?;
+        Ok(raw_body(&reply))
+    }
+
     /// The latest host and job stats the controller holds for a node. Unknown nodes are
     /// [`ApiError::NotFound`]; a known node that has not reported stats yields an empty value.
     pub async fn node_stats(&self, node: &NodeName) -> Result<NodeStats> {

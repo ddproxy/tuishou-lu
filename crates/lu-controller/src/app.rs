@@ -1,4 +1,4 @@
-use crate::routes::{agent, health, metrics, operator, schedule, scope, stats, status};
+use crate::routes::{agent, events, health, metrics, operator, schedule, scope, stats, status};
 use crate::state::AppState;
 use crate::time::{background_interval_secs, now};
 use axum::extract::DefaultBodyLimit;
@@ -86,6 +86,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             put(operator::set_group_limit).layer(op_json),
         )
         .route(
+            "/v1/tokens/{name}/revoke",
+            post(operator::revoke_token).layer(op_json),
+        )
+        .route(
             "/v1/jobs/{id}/cancel",
             post(operator::cancel_job).layer(op_json),
         )
@@ -110,6 +114,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/status", get(status::status))
         .route("/v1/stats", get(stats::stats))
+        .route("/v1/events", get(events::events))
         .route("/v1/repos", get(operator::list_repos))
         .route(
             "/v1/repos/{name}/sync",
@@ -264,6 +269,15 @@ pub async fn maintenance_tick(state: &Arc<AppState>) {
             Ok(Ok(expired)) => {
                 for (id, action) in expired {
                     state.note_deadline_expired();
+                    if let Ok(Ok(rec)) = tokio::task::spawn_blocking({
+                        let store = Arc::clone(&state.store);
+                        let id = id.clone();
+                        move || store.get_job(&id)
+                    })
+                    .await
+                    {
+                        state.publish_job(&rec);
+                    }
                     state.waiters.notify_job(id.as_ref());
                     state.record_audit(
                         lu_audit::Event::DeadlineMissed,
@@ -310,6 +324,15 @@ pub async fn maintenance_tick(state: &Arc<AppState>) {
             if !ids.is_empty() {
                 changed = true;
                 for id in &ids {
+                    if let Ok(Ok(rec)) = tokio::task::spawn_blocking({
+                        let store = Arc::clone(&state.store);
+                        let id = id.clone();
+                        move || store.get_job(&id)
+                    })
+                    .await
+                    {
+                        state.publish_job(&rec);
+                    }
                     state.waiters.notify_job(id.as_ref());
                 }
             }
@@ -326,6 +349,18 @@ pub async fn maintenance_tick(state: &Arc<AppState>) {
         Ok(Ok(v)) => {
             if !v.is_empty() {
                 changed = true;
+                for id in &v {
+                    if let Ok(Ok(rec)) = tokio::task::spawn_blocking({
+                        let store = Arc::clone(&state.store);
+                        let id = id.clone();
+                        move || store.get_job(&id)
+                    })
+                    .await
+                    {
+                        state.publish_job(&rec);
+                    }
+                    state.waiters.notify_job(id.as_ref());
+                }
             }
         }
         Ok(Err(e)) => tracing::warn!(?e, "expire_leases failed"),
@@ -370,6 +405,15 @@ pub async fn maintenance_tick(state: &Arc<AppState>) {
             if !v.is_empty() {
                 changed = true;
                 for id in &v {
+                    if let Ok(Ok(rec)) = tokio::task::spawn_blocking({
+                        let store = Arc::clone(&state.store);
+                        let id = id.clone();
+                        move || store.get_job(&id)
+                    })
+                    .await
+                    {
+                        state.publish_job(&rec);
+                    }
                     state.waiters.notify_job(id.as_ref());
                 }
             }
@@ -617,6 +661,7 @@ mod tests {
             groups: Vec::new(),
             blocked_dependent_ttl: "24h".to_owned(),
             read_per_minute: lu_config::DEFAULT_READ_PER_MINUTE,
+            events_subscribers: 128,
         };
         let state = Arc::new(AppState::from_config(&cfg, Arc::new(FailingRecoveryStore)).unwrap());
         let error = recover_on_boot(&state).await.unwrap_err();
