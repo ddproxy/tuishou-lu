@@ -464,6 +464,17 @@ impl StagedDir {
     pub fn job_id(&self) -> &str {
         &self.job_id
     }
+
+    /// Wraps an existing staged tree, for an agent that adopts a run staged by
+    /// an earlier process. The caller is responsible for checking the tree.
+    pub fn open(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let job_id = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self { path, job_id }
+    }
 }
 
 /// Largest base pack the controller will generate and the agent will accept.

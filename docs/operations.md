@@ -226,6 +226,12 @@ An excluded node is skipped for that job until an operator retries it; see
 
 If the controller is down for longer than a lease, agents cannot renew. When it returns, the same recovery path applies; a job can therefore consume a retry even though the harness itself did nothing wrong.
 
+## What an agent restart does
+
+`ting` records the harness it is running in a private state file beside its work directory. On start it adopts one still-running harness whose epoch renews successfully: it resumes log tailing from the recorded offset, heartbeats, stuck detection and completion under the original epoch. The remaining wall timeout is applied and the staged tree is kept; other trees left by earlier runs are cleared.
+
+Adoption is refused, and the recorded process group stopped, when the epoch is stale or cancelled, the lease cannot be renewed, the recorded process is gone or changed, its scope no longer owns it, or the profile or staged tree is missing. State files are private and contain no credentials. Harness output is capped at 50 MiB including bytes read before the restart. A transient systemd scope contains the harness when a manager is available; process-group signals are the fallback. Adoption does not restore a scoped MCP socket, so a job using `spawn` loses that socket when the agent exits.
+
 ## Dependency chains and blocked dependents
 
 A failed or cancelled predecessor leaves its blocked dependents `blocked` rather than failing them

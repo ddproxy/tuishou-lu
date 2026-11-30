@@ -1,4 +1,7 @@
 use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Stdio;
 
@@ -23,6 +26,11 @@ pub struct CommandSpec {
     pub env: Vec<(OsString, OsString)>,
     /// Bytes written to the child's stdin before it is closed. `None` gives it `/dev/null`.
     pub stdin: Option<Vec<u8>>,
+    /// File that receives both output streams. `None` uses pipes. A file-backed
+    /// run can be re-adopted after the supervisor goes away.
+    pub log_file: Option<PathBuf>,
+    /// Owner of a new log file, for a harness that runs as another account.
+    pub log_owner: Option<(u32, u32)>,
 }
 
 impl CommandSpec {
@@ -34,6 +42,8 @@ impl CommandSpec {
             cwd: None,
             env: Vec::new(),
             stdin: None,
+            log_file: None,
+            log_owner: None,
         }
     }
 
@@ -70,10 +80,57 @@ impl CommandSpec {
         self.stdin = Some(bytes.into());
         self
     }
+
+    /// Sends both output streams to a file instead of pipes, enabling adoption.
+    pub fn log_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.log_file = Some(path.into());
+        self
+    }
+
+    /// Sets the owner of a newly created log file.
+    pub fn log_owner(mut self, uid: u32, gid: u32) -> Self {
+        self.log_owner = Some((uid, gid));
+        self
+    }
+}
+
+/// Opens a private log file and returns two handles for the child's output.
+pub(crate) fn open_log(spec: &CommandSpec) -> io::Result<(Stdio, Stdio)> {
+    let Some(path) = &spec.log_file else {
+        return Ok((Stdio::piped(), Stdio::piped()));
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "harness log path is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true).write(true).mode(0o600);
+    let file = options.open(path)?;
+    if let Some((uid, gid)) = spec.log_owner {
+        if let Err(error) = std::os::unix::fs::chown(path, Some(uid), Some(gid)) {
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok((Stdio::from(file.try_clone()?), Stdio::from(file)))
 }
 
 /// Builds the tokio command: direct exec, own process group, explicit environment.
-pub(crate) fn build(spec: &CommandSpec) -> Command {
+pub(crate) fn build(spec: &CommandSpec, stdout: Stdio, stderr: Stdio) -> Command {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args);
     if let Some(cwd) = &spec.cwd {
@@ -94,8 +151,8 @@ pub(crate) fn build(spec: &CommandSpec) -> Command {
     } else {
         cmd.stdin(Stdio::null());
     }
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
+    cmd.stdout(stdout);
+    cmd.stderr(stderr);
     // Own process group, so a signal reaches the whole tree.
     cmd.process_group(0);
     // A dropped child must not be left running.
@@ -112,7 +169,7 @@ mod tests {
     fn harness_environment_exposes_no_controller_credentials() {
         assert!(BASE_ENV.iter().all(|name| !name.starts_with("LU_")));
         let spec = CommandSpec::new("/bin/true").env("LU_JOB_SOCKET", "/tmp/job.sock");
-        let command = build(&spec);
+        let command = build(&spec, Stdio::piped(), Stdio::piped());
         for (key, _) in command.as_std().get_envs() {
             let key = key.to_string_lossy();
             assert!(
@@ -133,7 +190,7 @@ mod tests {
         let spec = CommandSpec::new("/bin/true")
             .env("LU_JOB_SOCKET", "/tmp/job.sock")
             .env("LU_TOKEN", "explicit-value");
-        let command = build(&spec);
+        let command = build(&spec, Stdio::piped(), Stdio::piped());
         let allowed: Vec<&OsStr> = BASE_ENV
             .iter()
             .map(OsStr::new)

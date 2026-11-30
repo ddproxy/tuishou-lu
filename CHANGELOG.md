@@ -23,11 +23,17 @@ versioning.
 - `lu show` reports `diff_files` for failed jobs with a stored partial diff; in-place retries do not keep results.
 - `lu revoke-token` and `POST /v1/tokens/{name}/revoke` revoke a token by name; takes effect on the next request.
 - `GET /v1/events` streams job and node state changes over SSE with `Last-Event-ID` resume.
+- Private local state records one harness so an agent restart can adopt it.
+- An adopted harness resumes log upload, heartbeats and completion under its original epoch.
+- A transient systemd scope contains the harness when a manager is available.
 
 ### Changed
 
 - Built-in `opencode` keeps the former command line and provider markers.
 - A successful profile result file is appended to the job summary; needs-input markers annotate stuck summaries.
+- Breaking: harness stdout and stderr go to a private log file.
+- Breaking: a harness writing more than 50 MiB fails as execution even on exit zero.
+- Breaking: an agent restart adopts a live harness instead of leaving it to be fenced by the controller.
 - No wire or store-schema change.
 - Breaking: node load on `/metrics` is a floating-point gauge.
 - No store-schema change.

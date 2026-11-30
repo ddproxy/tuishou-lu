@@ -526,6 +526,8 @@ fn make_agent(
         builder: Arc::new(move |invocation| Ok(harness_script(&invocation.task_file))),
         housekeeper: None,
         gc_counters: Arc::new(housekeeping::GcCounters::default()),
+        state: super::state::StateStore::new(work_dir),
+        restart_hook: None,
     }
 }
 
@@ -1202,6 +1204,41 @@ fn assigned_controller(job_id: &JobId, spec: JobSpec) -> Arc<FakeController> {
 /// Ready once the job has completed and its workspace is gone.
 fn job_finished(workspace: PathBuf) -> impl Fn(&[Call]) -> bool {
     move |calls| has_complete(calls) && !workspace.exists()
+}
+
+/// Reads a process id written by a scripted harness, waiting for the shell to run.
+fn wait_for_pid_file(path: &Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(pid) = text.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no pid was written to {}", path.display());
+}
+
+/// True while a process is live. A reparented zombie is already gone.
+fn pid_is_running(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => match stat.rfind(')').and_then(|end| stat.get(end + 1..)) {
+            Some(rest) => !rest.trim_start().starts_with('Z'),
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
+async fn wait_until_pid_gone(pid: u32) -> bool {
+    for _ in 0..500 {
+        if !pid_is_running(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
 }
 
 /// Ready once `trigger` has been recorded and the workspace is gone, for jobs that stop
@@ -2953,6 +2990,128 @@ async fn job_workspace_removed_after_cancel() {
         "{calls:?}"
     );
     assert!(!workspace.exists());
+}
+
+#[tokio::test]
+async fn restarted_agent_resumes_the_running_harness_and_completes_the_job() {
+    let f = fixture();
+    let job_id = JobId::new();
+    let controller = assigned_controller(&job_id, test_spec(&f.repo_dir.to_string_lossy()));
+    let restarts = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&restarts);
+    let first = fast_agent(
+        &f.work_dir,
+        controller.clone(),
+        sh("echo first; sleep 1; echo second; exit 0"),
+    )
+    .with_restart_for_tests(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let (shutdown_tx, handle) = run_agent_with_shutdown(first);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while restarts.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the harness was never recorded");
+    let _ = shutdown_tx.send(());
+    handle.await.unwrap().expect("first agent failed");
+
+    let workspace = f.work_dir.join(job_id.as_str());
+    let calls = run_job(
+        &controller,
+        fast_agent(
+            &f.work_dir,
+            controller.clone(),
+            sh("echo first; sleep 1; echo second; exit 0"),
+        ),
+        job_finished(workspace.clone()),
+    )
+    .await;
+
+    let done = completions(&calls);
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0].outcome, Outcome::Done);
+    let text = log_text(&calls);
+    assert!(
+        text.contains("first"),
+        "missing output from before restart: {text:?}"
+    );
+    assert!(
+        text.contains("second"),
+        "missing output after restart: {text:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| matches!(c, Call::Renew { job_id: id, epoch: EPOCH } if *id == job_id)),
+        "adoption did not renew the lease: {calls:?}"
+    );
+    assert!(!workspace.exists());
+}
+
+#[tokio::test]
+async fn stale_epoch_refuses_adoption_and_stops_the_harness() {
+    let f = fixture();
+    let job_id = JobId::new();
+    let controller = assigned_controller(&job_id, test_spec(&f.repo_dir.to_string_lossy()));
+    let pid_file = f.work_dir.join("adopt.pid");
+    let restart_pid_file = pid_file.clone();
+    let restarts = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&restarts);
+    let first = fast_agent(&f.work_dir, controller.clone(), move |_task_file| {
+        CommandSpec::new("sh").arg("-c").arg(format!(
+            "echo $$ > '{}'; echo started; sleep 30",
+            restart_pid_file.display()
+        ))
+    })
+    .with_restart_for_tests(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let (shutdown_tx, handle) = run_agent_with_shutdown(first);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while restarts.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the harness was never recorded");
+    let pid = wait_for_pid_file(&pid_file);
+    assert!(pid_is_running(pid), "harness {pid} did not start");
+    let _ = shutdown_tx.send(());
+    handle.await.unwrap().expect("first agent failed");
+
+    controller.push_renew(Err(ApiError::StaleEpoch));
+    let second = fast_agent(&f.work_dir, controller.clone(), success_harness);
+    let (shutdown_tx, handle) = run_agent_with_shutdown(second);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !controller.check(|calls| calls.iter().any(|c| matches!(c, Call::Renew { .. }))) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("adoption did not renew");
+    assert!(
+        wait_until_pid_gone(pid).await,
+        "stale harness {pid} is still running"
+    );
+    let _ = shutdown_tx.send(());
+    handle.await.unwrap().expect("second agent failed");
+
+    let calls = controller.take_calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| matches!(c, Call::Renew { job_id: id, epoch: EPOCH } if *id == job_id)),
+        "renew used the wrong lease: {calls:?}"
+    );
+    assert!(completions(&calls).is_empty(), "{calls:?}");
+    let state_dir = f.work_dir.parent().unwrap().join("harness-state");
+    assert!(
+        !state_dir.join(format!("{}.json", job_id.as_str())).exists(),
+        "stale harness state survived"
+    );
 }
 
 #[tokio::test]

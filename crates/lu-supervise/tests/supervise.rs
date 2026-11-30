@@ -67,6 +67,13 @@ fn wait_until_gone(pid: u32) -> bool {
     false
 }
 
+/// Removes a path left by an earlier test run.
+fn remove_if_present(path: &Path) {
+    if path.exists() {
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_normal_exit_reports_its_code() {
     let mut run = Supervisor::spawn(sh("exit 7"), limits());
@@ -120,6 +127,22 @@ async fn too_much_output_ends_the_group() {
     let script = "while true; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done";
     let mut run = Supervisor::spawn(sh(script), limits);
     assert_eq!(run.wait().await, Outcome::OutputLimit);
+}
+
+#[tokio::test]
+async fn a_file_backed_run_cannot_exit_cleanly_past_the_output_cap() {
+    let log = temp_path("file-cap.log");
+    let status = temp_path("file-cap.status");
+    remove_if_present(&log);
+    remove_if_present(&status);
+
+    let mut limits = limits();
+    limits.max_output_bytes = 4096;
+    let script = "i=0; while [ $i -lt 200 ]; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; i=$((i+1)); done; exit 0";
+    let mut run = Supervisor::spawn(sh(script).log_file(&log), limits);
+    assert_eq!(run.wait().await, Outcome::OutputLimit);
+    assert!(std::fs::metadata(&log).unwrap().len() > 4096);
+    assert_eq!(std::fs::read_to_string(&status).unwrap(), "output-limit");
 }
 
 #[tokio::test]
@@ -254,4 +277,39 @@ async fn a_given_environment_entry_is_visible() {
 async fn path_is_passed_through() {
     let mut run = Supervisor::spawn(sh("test -n \"$PATH\""), limits());
     assert_eq!(run.wait().await, Outcome::Exited(0));
+}
+
+#[tokio::test]
+async fn an_adopted_run_tails_the_file_and_reports_the_original_status() {
+    let log = temp_path("adopt.log");
+    let pid_file = temp_path("adopt.pid");
+    remove_if_present(&log);
+    remove_if_present(&pid_file);
+    let _ = std::fs::remove_file(temp_path("adopt.status"));
+
+    let script = format!(
+        "echo $$ > {pid}; echo first; sleep 1; echo second; exit 0",
+        pid = pid_file.display()
+    );
+    let spec = sh(&script).log_file(&log);
+    let mut run = Supervisor::spawn(spec, limits());
+    let mut output = run.output();
+    let first = tokio::time::timeout(Duration::from_secs(5), output.recv())
+        .await
+        .expect("first chunk")
+        .expect("open channel");
+    assert_eq!(first.bytes, b"first\n");
+    let offset = run.log_offset();
+    assert!(offset >= first.bytes.len() as u64);
+    let pid = wait_for_pid(&pid_file);
+
+    run.detach();
+    drop(run);
+    drop(output);
+
+    let mut adopted = Supervisor::adopt(pid, pid, log, offset, None, limits());
+    let tail = tokio::spawn(drain(adopted.output()));
+    assert_eq!(adopted.wait().await, Outcome::Exited(0));
+    let bytes = tail.await.unwrap();
+    assert_eq!(bytes, b"second\n");
 }
