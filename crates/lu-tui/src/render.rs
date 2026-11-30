@@ -580,13 +580,28 @@ fn draw_process_pane(
             mem_area,
         );
     }
+    let content_height = body.height.saturating_sub(2) as usize;
+    let max_scroll = pane.lines.len().saturating_sub(content_height.max(1));
+    let scroll = pane.scroll.min(max_scroll);
     let lines: Vec<Line> = pane
         .lines
         .iter()
+        .skip(scroll)
+        .take(content_height)
         .map(|line| pane_line(line, theme))
         .collect();
+    let title = if pane.lines.len() > content_height {
+        format!(
+            "{} [{}/{}]",
+            pane.title,
+            (scroll + 1).min(pane.lines.len()),
+            pane.lines.len()
+        )
+    } else {
+        pane.title.clone()
+    };
     frame.render_widget(
-        Paragraph::new(Text::from(lines)).block(Block::bordered().title(pane.title.as_str())),
+        Paragraph::new(Text::from(lines)).block(Block::bordered().title(title.as_str())),
         body,
     );
 }
@@ -732,7 +747,12 @@ fn draw_with_theme_and_tables(
 
     let process_height = view.process_pane.as_ref().map_or(0, |pane| {
         let spark_h = if body.height >= 10 { 3 } else { 0 };
-        (spark_h + pane.lines.len() as u16 + 2).min(body.height.saturating_sub(1))
+        let h = (spark_h + pane.lines.len() as u16 + 2).min(body.height.saturating_sub(1));
+        if spark_h > 0 {
+            h.max(8)
+        } else {
+            h
+        }
     });
     let detail_height = view
         .cordon_pane
@@ -1098,7 +1118,7 @@ mod tests {
         focus.toggle_focus();
         let text = screen(&focus.view_with_width(Instant::now(), 90), 90, 12);
         assert!(text.contains("x proc"), "{text}");
-        assert!(!view.footer.contains("x proc"));
+        assert!(view.footer.contains("x proc"), "{:?}", view.footer);
     }
 
     #[test]
@@ -1362,29 +1382,26 @@ mod tests {
         dashboard.toggle_focus();
         dashboard.toggle_process_pane();
         dashboard.apply_update(Update::ProcessStats {
-            job_id: "01RUN".to_owned(),
             node: "peer-a".to_owned(),
             result: Ok(Some(ProcessJobView {
-                output_idle_secs: 130,
-                cpu_idle_secs: 140,
-                uploader_behind: None,
                 stuck: false,
                 processes: vec![ProcessTreeRow {
                     pid: 4242,
+                    ppid: 1,
                     state: "S".to_owned(),
                     cpu_s: 7,
                     rss_kb: 1024,
                     age_secs: 90,
+                    files: 12,
                     command: "opencode run".to_owned(),
                 }],
             })),
         });
         let text = screen(&dashboard.view_with_width(t0, 120), 120, 35);
-        assert!(text.contains("process 01RUN @ peer-a"), "{text}");
-        assert!(text.contains("output idle 130s"), "{text}");
-        assert!(text.contains("cpu idle 140s"), "{text}");
-        assert!(text.contains("uploader behind -"), "{text}");
+        assert!(text.contains("process peer-a"), "{text}");
         assert!(text.contains("PID"), "{text}");
+        assert!(text.contains("PPID"), "{text}");
+        assert!(text.contains("FILES"), "{text}");
         assert!(text.contains("4242"), "{text}");
         assert!(text.contains("opencode run"), "{text}");
         assert!(text.contains("load"), "{text}");

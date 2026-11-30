@@ -218,32 +218,27 @@ async fn fetch_process_stats(client: &Client, target: &ProcessPaneTarget) -> Upd
         if stats.host.is_none() && stats.jobs.is_empty() {
             return Ok(None);
         }
-        let job_id = JobId::parse(&target.job_id).map_err(|error| error.to_string())?;
-        let Some(job) = stats.jobs.into_iter().find(|job| job.job_id == job_id) else {
-            return Ok(None);
-        };
-        Ok(Some(ProcessJobView {
-            output_idle_secs: job.output_idle_secs,
-            cpu_idle_secs: job.cpu_idle_secs,
-            uploader_behind: None,
-            stuck: job.stuck,
-            processes: job
-                .processes
-                .into_iter()
-                .map(|proc| ProcessTreeRow {
-                    pid: proc.pid,
-                    state: printable(&proc.state),
-                    cpu_s: proc.cpu_secs,
-                    rss_kb: proc.rss_kb,
-                    age_secs: proc.age_secs,
-                    command: printable(&proc.cmdline),
-                })
-                .collect(),
-        }))
+        let stuck = stats.jobs.iter().any(|job| job.stuck);
+        let mut processes: Vec<ProcessTreeRow> = stats
+            .jobs
+            .into_iter()
+            .flat_map(|job| job.processes.into_iter())
+            .map(|proc| ProcessTreeRow {
+                pid: proc.pid,
+                ppid: proc.ppid,
+                state: printable(&proc.state),
+                cpu_s: proc.cpu_secs,
+                rss_kb: proc.rss_kb,
+                age_secs: proc.age_secs,
+                files: proc.open_files,
+                command: printable(&proc.cmdline),
+            })
+            .collect();
+        processes.sort_by(|a, b| b.cpu_s.cmp(&a.cpu_s).then(b.rss_kb.cmp(&a.rss_kb)));
+        Ok(Some(ProcessJobView { stuck, processes }))
     }
     .await;
     Update::ProcessStats {
-        job_id: target.job_id.clone(),
         node: target.node.clone(),
         result,
     }

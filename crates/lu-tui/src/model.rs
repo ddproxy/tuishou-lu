@@ -187,30 +187,28 @@ pub enum Request {
     },
 }
 
-/// The job whose node stats the process pane shows.
+/// The node whose stats the process pane shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessPaneTarget {
-    pub job_id: String,
     pub node: String,
 }
 
-/// One process in a job's tree, as shown in the process pane.
+/// One process in a node's harness tree, as shown in the process pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessTreeRow {
     pub pid: u32,
+    pub ppid: u32,
     pub state: String,
     pub cpu_s: u64,
     pub rss_kb: u64,
     pub age_secs: u64,
+    pub files: u32,
     pub command: String,
 }
 
-/// Stats for the selected job, as shown in the process pane.
+/// Processes for the selected node, as shown in the process pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessJobView {
-    pub output_idle_secs: u64,
-    pub cpu_idle_secs: u64,
-    pub uploader_behind: Option<String>,
     pub stuck: bool,
     pub processes: Vec<ProcessTreeRow>,
 }
@@ -228,7 +226,6 @@ pub enum Update {
         result: Result<(), String>,
     },
     ProcessStats {
-        job_id: String,
         node: String,
         /// `Ok(None)` means the node sent no stats.
         result: Result<Option<ProcessJobView>, String>,
@@ -411,6 +408,13 @@ struct Frozen {
     taken: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessSort {
+    #[default]
+    Cpu,
+    Rss,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Dashboard {
     live: Snapshot,
@@ -429,6 +433,9 @@ pub struct Dashboard {
     node_history: HashMap<String, NodeHistory>,
     process_target: Option<ProcessPaneTarget>,
     process: Option<ProcessPaneState>,
+    process_sort: ProcessSort,
+    process_sort_desc: bool,
+    process_scroll: usize,
 }
 
 impl Dashboard {
@@ -504,11 +511,7 @@ impl Dashboard {
                 drain,
                 result,
             } => self.apply_drain(&node, drain, result),
-            Update::ProcessStats {
-                job_id,
-                node,
-                result,
-            } => self.apply_process_stats(&job_id, &node, result),
+            Update::ProcessStats { node, result } => self.apply_process_stats(&node, result),
         }
     }
 
@@ -517,22 +520,29 @@ impl Dashboard {
         if self.process_target.is_some() {
             self.process_target = None;
             self.process = None;
+            self.process_scroll = 0;
+            self.process_sort = ProcessSort::Cpu;
+            self.process_sort_desc = true;
             return Some(None);
         }
-        if self.selection.focus != Focus::Jobs {
-            return None;
-        }
-        let job = self.current().jobs.get(self.selection.job)?;
-        if job.state.parse::<JobState>() != Ok(JobState::Running) {
-            return None;
-        }
-        let node = job.node.as_ref()?.clone();
-        let target = ProcessPaneTarget {
-            job_id: job.id.clone(),
-            node,
-        };
+        let node = match self.selection.focus {
+            Focus::Nodes => self
+                .current()
+                .nodes
+                .get(self.selection.node)
+                .map(|node| node.name.clone()),
+            Focus::Jobs | Focus::Graph => self
+                .current()
+                .jobs
+                .get(self.selection.job)
+                .and_then(|job| job.node.clone()),
+        }?;
+        let target = ProcessPaneTarget { node };
         self.process_target = Some(target.clone());
         self.process = Some(ProcessPaneState::Loading);
+        self.process_sort = ProcessSort::Cpu;
+        self.process_sort_desc = true;
+        self.process_scroll = 0;
         self.pending = None;
         Some(Some(target))
     }
@@ -541,22 +551,55 @@ impl Dashboard {
     pub fn close_process_pane(&mut self) -> bool {
         if self.process_target.take().is_some() {
             self.process = None;
+            self.process_scroll = 0;
+            self.process_sort = ProcessSort::Cpu;
+            self.process_sort_desc = true;
             true
         } else {
             false
         }
     }
 
-    fn apply_process_stats(
-        &mut self,
-        job_id: &str,
-        node: &str,
-        result: Result<Option<ProcessJobView>, String>,
-    ) {
+    pub fn process_pane_open(&self) -> bool {
+        self.process_target.is_some()
+    }
+
+    pub fn scroll_process(&mut self, down: bool) {
+        if self.process_target.is_none() {
+            return;
+        }
+        if down {
+            self.process_scroll = self.process_scroll.saturating_add(3);
+        } else {
+            self.process_scroll = self.process_scroll.saturating_sub(3);
+        }
+    }
+
+    pub fn cycle_process_sort(&mut self) {
+        if self.process_target.is_none() {
+            return;
+        }
+        self.process_sort = match self.process_sort {
+            ProcessSort::Cpu => ProcessSort::Rss,
+            ProcessSort::Rss => ProcessSort::Cpu,
+        };
+        self.process_sort_desc = true;
+        self.process_scroll = 0;
+    }
+
+    pub fn reverse_process_sort(&mut self) {
+        if self.process_target.is_none() {
+            return;
+        }
+        self.process_sort_desc = !self.process_sort_desc;
+        self.process_scroll = 0;
+    }
+
+    fn apply_process_stats(&mut self, node: &str, result: Result<Option<ProcessJobView>, String>) {
         let Some(target) = &self.process_target else {
             return;
         };
-        if target.job_id != job_id || target.node != node {
+        if target.node != node {
             return;
         }
         self.process = Some(match result {
@@ -956,6 +999,9 @@ impl Dashboard {
             show_graph: !self.graph_hidden,
             process_target: self.process_target.as_ref(),
             process: self.process.as_ref(),
+            process_sort: self.process_sort,
+            process_sort_desc: self.process_sort_desc,
+            process_scroll: self.process_scroll,
             cordon_pane: if self.selection.focus == Focus::Nodes {
                 snapshot
                     .nodes
@@ -984,6 +1030,7 @@ pub struct ProcessPaneView {
     pub lines: Vec<Line>,
     pub load_spark: Vec<u64>,
     pub mem_spark: Vec<u64>,
+    pub scroll: usize,
 }
 
 /// What the screen shows; the renderer only lays the lines out.
@@ -1034,6 +1081,9 @@ struct ViewBuild<'a> {
     show_graph: bool,
     process_target: Option<&'a ProcessPaneTarget>,
     process: Option<&'a ProcessPaneState>,
+    process_sort: ProcessSort,
+    process_sort_desc: bool,
+    process_scroll: usize,
     cordon_pane: Option<ProcessPaneView>,
 }
 
@@ -1193,6 +1243,7 @@ fn cordon_pane_view(node: &NodeRow) -> ProcessPaneView {
         lines,
         load_spark: Vec::new(),
         mem_spark: Vec::new(),
+        scroll: 0,
     }
 }
 
@@ -1337,26 +1388,33 @@ fn pad_left(text: &str, width: usize) -> String {
     }
 }
 
-fn node_line(node: &NodeRow, controller_version: Option<&str>, version_width: usize) -> Line {
-    let (base_state, base_tone) = node_state_base(node);
-    let seen = node.seen_secs_ago.map_or("-".to_owned(), short_age);
+fn node_version_display(node: &NodeRow, controller_version: Option<&str>) -> (String, bool) {
     let version = node
         .version
         .as_deref()
         .map(printable)
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "-".to_owned());
-    let version_tone = match controller_version {
+    let mismatch = match controller_version {
         Some(cv) => {
             let controller = cv.split(" · ").next().unwrap_or(cv);
-            if same_build(&version, controller) {
-                Tone::Plain
-            } else {
-                Tone::Warn
-            }
+            !same_build(&version, controller)
         }
-        None => Tone::Plain,
+        None => false,
     };
+    let display = if mismatch {
+        format!("!{version}")
+    } else {
+        version
+    };
+    (display, mismatch)
+}
+
+fn node_line(node: &NodeRow, controller_version: Option<&str>, version_width: usize) -> Line {
+    let (base_state, base_tone) = node_state_base(node);
+    let seen = node.seen_secs_ago.map_or("-".to_owned(), short_age);
+    let (version, mismatch) = node_version_display(node, controller_version);
+    let version_tone = if mismatch { Tone::Warn } else { Tone::Plain };
     let load_text = node
         .load1
         .map(|v| format!("{v:.1}"))
@@ -1540,84 +1598,87 @@ fn process_pane_view(
     target: &ProcessPaneTarget,
     process: Option<&ProcessPaneState>,
     node_history: &HashMap<String, NodeHistory>,
+    sort: ProcessSort,
+    sort_desc: bool,
+    scroll: usize,
 ) -> ProcessPaneView {
-    let title = format!(
-        "process {} @ {}",
-        printable(&target.job_id),
-        printable(&target.node)
-    );
+    let title = format!("process {}", printable(&target.node));
     let history = node_history.get(&target.node).cloned().unwrap_or_default();
     let mut lines = Vec::new();
     match process {
         Some(ProcessPaneState::Stats(stats)) => {
-            let counter_tone = if stats.stuck {
-                Tone::Bad
-            } else if stats.output_idle_secs > 120 && stats.cpu_idle_secs > 120 {
-                Tone::Warn
-            } else {
-                Tone::Plain
+            let sort_label = match (sort, sort_desc) {
+                (ProcessSort::Cpu, true) => "cpu↓",
+                (ProcessSort::Cpu, false) => "cpu↑",
+                (ProcessSort::Rss, true) => "rss↓",
+                (ProcessSort::Rss, false) => "rss↑",
             };
-            let uploader = stats
-                .uploader_behind
-                .as_deref()
-                .map(printable)
-                .unwrap_or_else(|| "-".to_owned());
             lines.push(Line::new(
                 format!(
-                    "output idle {}s   cpu idle {}s   uploader behind {}",
-                    stats.output_idle_secs, stats.cpu_idle_secs, uploader
-                ),
-                counter_tone,
-            ));
-            lines.push(Line::new(
-                format!(
-                    "{:>7} {:>5} {:>6} {:>7} {:>6}  COMMAND",
-                    "PID", "STATE", "CPU_S", "RSS", "AGE"
+                    "{:>7} {:>7} {:>5} {:>9} {:>7} {:>6} {:>5}  COMMAND  ({sort_label})",
+                    "PID", "PPID", "STATE", "CPU_S", "RSS", "AGE", "FILES"
                 ),
                 Tone::Heading,
             ));
-            if stats.processes.is_empty() {
+            let mut rows: Vec<&ProcessTreeRow> = stats.processes.iter().collect();
+            rows.sort_by(|a, b| {
+                let ord = match sort {
+                    ProcessSort::Cpu => a.cpu_s.cmp(&b.cpu_s).then(a.rss_kb.cmp(&b.rss_kb)),
+                    ProcessSort::Rss => a.rss_kb.cmp(&b.rss_kb).then(a.cpu_s.cmp(&b.cpu_s)),
+                };
+                if sort_desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            });
+            if rows.is_empty() {
                 lines.push(Line::new("no processes", Tone::Dim));
             }
-            for (i, proc) in stats.processes.iter().enumerate() {
-                let indent = "  ".repeat(i.min(6));
+            let max_scroll = rows.len().saturating_sub(1);
+            let scroll = scroll.min(max_scroll);
+            for proc in rows.into_iter().skip(scroll) {
                 let state = printable(&proc.state);
-                let state_tone = if state == "D" || state == "Z" {
+                let slow = state == "D" || state == "Z";
+                let stuck = stats.stuck && slow;
+                let tone = if slow || stuck {
                     Tone::Bad
                 } else {
                     Tone::Plain
                 };
-                let mut segments = vec![
-                    Segment::new(format!("{:>7} ", proc.pid), Tone::Plain),
-                    Segment::new(format!("{:>5}", state), state_tone),
-                    Segment::new(
-                        format!(
-                            " {:>6} {:>7} {:>6}  {}{}",
-                            proc.cpu_s,
-                            proc.rss_kb,
-                            short_age(proc.age_secs),
-                            indent,
-                            printable(&proc.command)
-                        ),
-                        Tone::Plain,
-                    ),
-                ];
-                let mut line = Line::rich(std::mem::take(&mut segments));
-                line.text = format!(
-                    "{:>7} {:>5} {:>6} {:>7} {:>6}  {}{}",
+                let marker = if slow || stuck { "!" } else { " " };
+                let text = format!(
+                    "{:>7} {:>7} {:>5} {:>9} {:>7} {:>6} {:>5} {marker} {}",
                     proc.pid,
+                    proc.ppid,
                     state,
                     proc.cpu_s,
                     proc.rss_kb,
                     short_age(proc.age_secs),
-                    indent,
+                    proc.files,
                     printable(&proc.command)
                 );
-                line.tone = if state_tone == Tone::Bad {
-                    Tone::Bad
-                } else {
-                    Tone::Plain
-                };
+                let mut segments = vec![
+                    Segment::new(format!("{:>7} {:>7} ", proc.pid, proc.ppid), Tone::Plain),
+                    Segment::new(
+                        format!("{:>5}", state),
+                        if slow { Tone::Bad } else { Tone::Plain },
+                    ),
+                    Segment::new(
+                        format!(
+                            " {:>9} {:>7} {:>6} {:>5} {marker} {}",
+                            proc.cpu_s,
+                            proc.rss_kb,
+                            short_age(proc.age_secs),
+                            proc.files,
+                            printable(&proc.command)
+                        ),
+                        tone,
+                    ),
+                ];
+                let mut line = Line::rich(std::mem::take(&mut segments));
+                line.text = text;
+                line.tone = tone;
                 lines.push(line);
             }
         }
@@ -1647,6 +1708,7 @@ fn process_pane_view(
         lines,
         load_spark: history.load,
         mem_spark: history.mem_pct,
+        scroll,
     }
 }
 
@@ -1764,13 +1826,20 @@ impl ViewModel {
             show_graph,
             process_target,
             process,
+            process_sort,
+            process_sort_desc,
+            process_scroll,
             cordon_pane,
         } = args;
         let version_width = snapshot
             .nodes
             .iter()
-            .filter_map(|node| node.version.as_deref())
-            .map(|version| printable(version).chars().count())
+            .map(|node| {
+                node_version_display(node, controller_version)
+                    .0
+                    .chars()
+                    .count()
+            })
             .max()
             .unwrap_or(10)
             .clamp(10, MAX_VERSION_BYTES);
@@ -1878,8 +1947,16 @@ impl ViewModel {
             env!("CARGO_PKG_VERSION"),
             controller
         );
-        let process_pane =
-            process_target.map(|target| process_pane_view(target, process, node_history));
+        let process_pane = process_target.as_ref().map(|target| {
+            process_pane_view(
+                target,
+                process,
+                node_history,
+                process_sort,
+                process_sort_desc,
+                process_scroll,
+            )
+        });
         let selected_job = snapshot.jobs.get(selection.job);
         let graph_detail = selected_job.map(|job| {
             Line::new(
@@ -1894,18 +1971,22 @@ impl ViewModel {
                 job_tone(&job.state),
             )
         });
-        let footer = match selection.focus {
-            Focus::Nodes => {
-                "↑↓/jk node  s/S/r/click sort  Tab focus  d drain  g graph  p pause  q quit"
+        let footer = if process_target.is_some() {
+            "↑↓/jk scroll  c cpu/rss  C reverse  Esc/x close  Tab focus  p pause  q quit".to_owned()
+        } else {
+            match selection.focus {
+                Focus::Nodes => {
+                    "↑↓/jk node  s/S/r/click sort  Tab focus  d drain  x proc  g graph  p pause  q quit"
+                }
+                Focus::Jobs => {
+                    "↑↓/jk job  s/S/r/click sort  Tab focus  ⏎ log  x proc  g graph  p pause  q quit"
+                }
+                Focus::Graph => {
+                    "h/l parent-child  j/k sibling  Home/End ends  ⏎ log  click/wheel  Tab focus  q quit"
+                }
             }
-            Focus::Jobs => {
-                "↑↓/jk job  s/S/r/click sort  Tab focus  ⏎ log  x proc  g graph  p pause  q quit"
-            }
-            Focus::Graph => {
-                "h/l parent-child  j/k sibling  Home/End ends  ⏎ log  click/wheel  Tab focus  q quit"
-            }
-        }
-        .to_owned();
+            .to_owned()
+        };
         Self {
             title,
             charts: charts(history),
@@ -2617,7 +2698,7 @@ mod tests {
         assert!(
             old.segments
                 .iter()
-                .any(|s| s.text.trim() == "0.1.0" && s.tone == Tone::Warn),
+                .any(|s| s.text.trim() == "!0.1.0" && s.tone == Tone::Warn),
             "{:?}",
             old.segments
         );
@@ -2629,7 +2710,7 @@ mod tests {
         assert!(
             none.segments
                 .iter()
-                .any(|s| s.text.trim() == "-" && s.tone == Tone::Warn),
+                .any(|s| s.text.trim() == "!-" && s.tone == Tone::Warn),
             "{:?}",
             none.segments
         );
@@ -2645,6 +2726,9 @@ mod tests {
             "{:?}",
             same.segments
         );
+        let table = view.table_text();
+        assert!(table.contains("!0.1.0"), "{table}");
+        assert!(table.contains("!-"), "{table}");
     }
 
     #[test]
@@ -2755,7 +2839,7 @@ mod tests {
     }
 
     #[test]
-    fn process_pane_shows_counters_tree_colours_and_no_stats() {
+    fn process_pane_shows_tree_columns_sort_and_no_stats() {
         let mut dashboard = Dashboard::new();
         let t0 = Instant::now();
         dashboard.apply(
@@ -2793,101 +2877,98 @@ mod tests {
         dashboard.toggle_focus();
         dashboard.toggle_process_pane();
         dashboard.apply_update(Update::ProcessStats {
-            job_id: "01RUN".to_owned(),
             node: "n1".to_owned(),
             result: Ok(Some(ProcessJobView {
-                output_idle_secs: 130,
-                cpu_idle_secs: 140,
-                uploader_behind: None,
                 stuck: false,
                 processes: vec![
                     ProcessTreeRow {
                         pid: 10,
+                        ppid: 1,
                         state: "D".to_owned(),
                         cpu_s: 1,
-                        rss_kb: 2,
+                        rss_kb: 200,
                         age_secs: 3,
-                        command: "cmd".to_owned(),
+                        files: 5,
+                        command: "cmd-d".to_owned(),
                     },
                     ProcessTreeRow {
                         pid: 11,
-                        state: "Z".to_owned(),
-                        cpu_s: 0,
-                        rss_kb: 0,
+                        ppid: 10,
+                        state: "S".to_owned(),
+                        cpu_s: 9,
+                        rss_kb: 100,
                         age_secs: 4,
-                        command: "zombie".to_owned(),
+                        files: 7,
+                        command: "cmd-s".to_owned(),
                     },
                 ],
             })),
         });
         let view = dashboard.view(t0);
         let pane = view.process_pane.as_ref().unwrap();
-        assert!(
-            pane.lines[0].text.contains("output idle 130s"),
-            "{:?}",
-            pane.lines
-        );
-        assert!(
-            pane.lines[0].text.contains("cpu idle 140s"),
-            "{:?}",
-            pane.lines
-        );
-        assert!(
-            pane.lines[0].text.contains("uploader behind -"),
-            "{:?}",
-            pane.lines
-        );
-        assert_eq!(
-            pane.lines[0].tone,
-            Tone::Warn,
-            "idle>120s and not stuck => orange/warn"
-        );
+        assert!(pane.title.contains("process n1"), "{:?}", pane.title);
+        let header = &pane.lines[0].text;
+        for col in [
+            "PID", "PPID", "STATE", "CPU_S", "RSS", "AGE", "FILES", "COMMAND",
+        ] {
+            assert!(header.contains(col), "{header}");
+        }
+        let pos_s = pane
+            .lines
+            .iter()
+            .position(|l| l.text.contains("cmd-s"))
+            .unwrap();
+        let pos_d = pane
+            .lines
+            .iter()
+            .position(|l| l.text.contains("cmd-d"))
+            .unwrap();
+        assert!(pos_s < pos_d, "{:?}", pane.lines);
         let drow = pane
             .lines
             .iter()
-            .find(|l| l.text.contains("  10 ") || l.text.starts_with("     10"))
+            .find(|l| l.text.contains("cmd-d"))
             .unwrap();
-        assert!(
-            drow.segments
-                .iter()
-                .any(|s| s.text.trim() == "D" && s.tone == Tone::Bad),
-            "{:?}",
-            drow.segments
-        );
-        let zrow = pane
+        assert_eq!(drow.tone, Tone::Bad);
+        assert!(drow.text.contains('!'));
+
+        dashboard.cycle_process_sort();
+        let pane = dashboard.view(t0).process_pane.unwrap();
+        let pos_d = pane
             .lines
             .iter()
-            .find(|l| l.text.contains("  11 ") || l.text.starts_with("     11"))
+            .position(|l| l.text.contains("cmd-d"))
+            .unwrap();
+        let pos_s = pane
+            .lines
+            .iter()
+            .position(|l| l.text.contains("cmd-s"))
             .unwrap();
         assert!(
-            zrow.segments
-                .iter()
-                .any(|s| s.text.trim() == "Z" && s.tone == Tone::Bad),
-            "{:?}",
-            zrow.segments
+            pos_d < pos_s,
+            "rss desc should put cmd-d first: {:?}",
+            pane.lines
         );
 
-        dashboard.apply_update(Update::ProcessStats {
-            job_id: "01RUN".to_owned(),
-            node: "n1".to_owned(),
-            result: Ok(Some(ProcessJobView {
-                output_idle_secs: 130,
-                cpu_idle_secs: 140,
-                uploader_behind: Some("5s".to_owned()),
-                stuck: true,
-                processes: Vec::new(),
-            })),
-        });
+        dashboard.reverse_process_sort();
         let pane = dashboard.view(t0).process_pane.unwrap();
-        assert_eq!(pane.lines[0].tone, Tone::Bad, "stuck => red");
+        let pos_s = pane
+            .lines
+            .iter()
+            .position(|l| l.text.contains("cmd-s"))
+            .unwrap();
+        let pos_d = pane
+            .lines
+            .iter()
+            .position(|l| l.text.contains("cmd-d"))
+            .unwrap();
         assert!(
-            pane.lines[0].text.contains("uploader behind 5s"),
-            "{:?}",
-            pane.lines[0].text
+            pos_s < pos_d,
+            "rss asc should put cmd-s first: {:?}",
+            pane.lines
         );
 
         dashboard.apply_update(Update::ProcessStats {
-            job_id: "01RUN".to_owned(),
             node: "n1".to_owned(),
             result: Ok(None),
         });
@@ -2910,7 +2991,6 @@ mod tests {
         dashboard.toggle_process_pane();
 
         dashboard.apply_update(Update::ProcessStats {
-            job_id: "01ABC".to_owned(),
             node: "ct-1".to_owned(),
             result: Err("podman: no such container: harness-ct-1".to_owned()),
         });
@@ -2924,7 +3004,6 @@ mod tests {
         assert_eq!(pane.lines[1].tone, Tone::Dim);
 
         dashboard.apply_update(Update::ProcessStats {
-            job_id: "01ABC".to_owned(),
             node: "ct-1".to_owned(),
             result: Err("permission denied".to_owned()),
         });
@@ -2971,19 +3050,17 @@ mod tests {
         dashboard.toggle_focus();
         dashboard.toggle_process_pane();
         dashboard.apply_update(Update::ProcessStats {
-            job_id: "01RUN".to_owned(),
             node: "node\u{1b}[31m".to_owned(),
             result: Ok(Some(ProcessJobView {
-                output_idle_secs: 1,
-                cpu_idle_secs: 1,
-                uploader_behind: Some("x\u{1b}[2J".to_owned()),
                 stuck: false,
                 processes: vec![ProcessTreeRow {
                     pid: 1,
+                    ppid: 0,
                     state: "R\u{1b}[0m".to_owned(),
                     cpu_s: 1,
                     rss_kb: 1,
                     age_secs: 1,
+                    files: 1,
                     command: "echo \u{2028}bad".to_owned(),
                 }],
             })),

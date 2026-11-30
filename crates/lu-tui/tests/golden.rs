@@ -253,7 +253,6 @@ fn node_health_and_container_error_render_is_stable() {
     dashboard.toggle_focus();
     dashboard.toggle_process_pane();
     dashboard.apply_update(Update::ProcessStats {
-        job_id: "01RUN".to_owned(),
         node: "crit".to_owned(),
         result: Err("podman: no such container: harness-crit".to_owned()),
     });
