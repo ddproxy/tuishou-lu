@@ -23,6 +23,7 @@ versioning.
 - A successful profile result file is appended to the job summary; needs-input markers annotate stuck summaries.
 - No wire or store-schema change.
 - Breaking: node load on `/metrics` is a floating-point gauge.
+- No store-schema change.
 - Breaking: `[agent] harness` is now a parse-only compatibility alias with no effect.
 - Breaking: removed `[agent] opencode_server`; set `[agent.harness_profiles.opencode].server`.
 - Breaking: removed `[agent] opencode_password_file` and its password injection; use profile `secret_env`.
@@ -45,6 +46,9 @@ versioning.
 - Provider 4xx validation errors matching profile `provider_markers` now fail as `provider`, not `execution`.
 - A provider marker followed by output idleness stops the process group and fails as `provider` at the job's idle timeout.
 - An empty diff against a change expectation is noted `suspect` rather than `no changes`.
+- Breaking: MCP write tools use `requires` instead of `require`.
+- Breaking: job wire payloads spell `keep_on_failure` canonically; the old spelling still decodes.
+- MCP write tools accept the remaining `lu submit` spec fields and derive their schemas from one table.
 
 ## [0.8.0]
 

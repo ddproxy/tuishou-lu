@@ -12,7 +12,7 @@ use crate::ids::{is_name_byte, JobId};
 use crate::label::valid_label;
 use crate::limits::{
     DEFAULT_PRIORITY, DEFAULT_TIMEOUT_SECS, MAX_AFTER_JOBS, MAX_CACHE_DIRS, MAX_CACHE_DIR_BYTES,
-    MAX_COLLECT_INPUTS, MAX_CONTEXT_BYTES, MAX_EXPECT_GLOB_BYTES, MAX_EXPECT_ITEMS,
+    MAX_COLLECT_INPUTS, MAX_CONTEXT_BYTES, MAX_DIFF_BYTES, MAX_EXPECT_GLOB_BYTES, MAX_EXPECT_ITEMS,
     MAX_EXPECT_PATH_BYTES, MAX_FALLBACKS, MAX_GIT_REF_BYTES, MAX_GROUP_BYTES,
     MAX_IDEMPOTENCY_KEY_BYTES, MAX_IDLE_TIMEOUT_SECS, MAX_MODEL_BYTES, MAX_NAME_BYTES,
     MAX_ORIGIN_BYTES, MAX_ORIGIN_REF_BYTES, MAX_PRIORITY, MAX_PUBLISH_BRANCH_BYTES,
@@ -121,6 +121,7 @@ pub enum WorkspacePolicy {
     #[default]
     Ephemeral,
     /// Keep on failure for the agent's `failed_ttl`; delete at once on success.
+    #[serde(rename = "keep_on_failure", alias = "keeponfailure")]
     KeepOnFailure,
     /// Keep for the agent's `keep_ttl`.
     Keep,
@@ -940,6 +941,53 @@ impl SourceSpec {
     }
 }
 
+/// The kind of value an operator supplies for one [`JobSpec`] input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecInputKind {
+    String,
+    Boolean,
+    Integer,
+    Strings,
+    Choices,
+}
+
+/// A built-in value for a [`SpecInput`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecDefault {
+    Int(i64),
+    Str(&'static str),
+}
+
+/// One operator-settable input on [`JobSpec`]. Tool schemas are built from this table, so a new
+/// submission field cannot reach the spec without reaching the tool schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecInput {
+    pub name: &'static str,
+    pub kind: SpecInputKind,
+    pub description: &'static str,
+    pub required: bool,
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub default: Option<SpecDefault>,
+    /// Range checks belong to `JobSpec::validate`, which reports the canonical field error.
+    pub spec_bounds: bool,
+}
+
+const fn const_str_eq(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
 /// A job to run. `harness` defaults to `opencode` and `timeout_secs` to an hour.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobSpec {
@@ -1216,6 +1264,384 @@ impl<'de> Deserialize<'de> for JobSpec {
 }
 
 impl JobSpec {
+    /// Inputs accepted at submission by both the CLI and the operator tools. `repo`, `ref` and
+    /// `task` are required for a new job; retry inherits them from the stored spec.
+    pub const INPUTS: &'static [SpecInput] = &[
+        SpecInput {
+            name: "repo",
+            kind: SpecInputKind::String,
+            description: "Repository URL or absolute local path",
+            required: true,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "ref",
+            kind: SpecInputKind::String,
+            description: "Git ref to check out",
+            required: true,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "task",
+            kind: SpecInputKind::String,
+            description: "Task text, never a path",
+            required: true,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "harness",
+            kind: SpecInputKind::String,
+            description: "Harness name",
+            required: false,
+            min: None,
+            max: None,
+            default: Some(SpecDefault::Str("opencode")),
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "provider",
+            kind: SpecInputKind::String,
+            description: "Provider name",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "model",
+            kind: SpecInputKind::String,
+            description: "Model name",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "fallbacks",
+            kind: SpecInputKind::Choices,
+            description: "Alternate providers in order, at most 4",
+            required: false,
+            min: Some(0),
+            max: Some(MAX_FALLBACKS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "timeout_secs",
+            kind: SpecInputKind::Integer,
+            description: "Job timeout in seconds",
+            required: false,
+            min: Some(MIN_TIMEOUT_SECS as i64),
+            max: Some(MAX_TIMEOUT_SECS as i64),
+            default: Some(SpecDefault::Int(DEFAULT_TIMEOUT_SECS as i64)),
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "timeout",
+            kind: SpecInputKind::Integer,
+            description: "Job timeout in seconds; wins over timeout_secs",
+            required: false,
+            min: Some(MIN_TIMEOUT_SECS as i64),
+            max: Some(MAX_TIMEOUT_SECS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "idle_timeout_secs",
+            kind: SpecInputKind::Integer,
+            description: "Stop the harness after this many seconds without output",
+            required: false,
+            min: Some(MIN_TIMEOUT_SECS as i64),
+            max: Some(MAX_IDLE_TIMEOUT_SECS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "idle_timeout",
+            kind: SpecInputKind::Integer,
+            description: "Idle timeout in seconds; wins over idle_timeout_secs",
+            required: false,
+            min: Some(MIN_TIMEOUT_SECS as i64),
+            max: Some(MAX_IDLE_TIMEOUT_SECS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "on_stuck",
+            kind: SpecInputKind::String,
+            description: "Action when continuously stuck: none, cancel or retry; absent uses the agent default",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "stuck_after_secs",
+            kind: SpecInputKind::Integer,
+            description: "Seconds continuously stuck before acting; absent uses the agent default",
+            required: false,
+            min: Some(MIN_STUCK_AFTER_SECS as i64),
+            max: Some(MAX_STUCK_AFTER_SECS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "stuck_after",
+            kind: SpecInputKind::Integer,
+            description: "Seconds continuously stuck before acting; wins over stuck_after_secs",
+            required: false,
+            min: Some(MIN_STUCK_AFTER_SECS as i64),
+            max: Some(MAX_STUCK_AFTER_SECS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "after",
+            kind: SpecInputKind::Strings,
+            description: "Job ids that must finish first, at most 16",
+            required: false,
+            min: Some(0),
+            max: Some(MAX_AFTER_JOBS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "after_keys",
+            kind: SpecInputKind::Strings,
+            description: "Idempotency keys of jobs that must finish first, at most 16",
+            required: false,
+            min: Some(0),
+            max: Some(MAX_AFTER_JOBS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "collect",
+            kind: SpecInputKind::String,
+            description: "Collect dependency inputs into .lu/inputs: none, files, apply or both; defaults to apply",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "include_failed",
+            kind: SpecInputKind::Boolean,
+            description: "Include failed and cancelled dependencies as inputs when they stored a diff",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "on_conflict",
+            kind: SpecInputKind::String,
+            description: "Handle input patches that do not apply: fail, markers or skip; defaults to fail",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "allow_empty",
+            kind: SpecInputKind::Boolean,
+            description: "Expect an empty diff, so no no_changes note is added when the job is done",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "expect_files",
+            kind: SpecInputKind::Strings,
+            description: "Relative working-tree paths that must exist after the run, at most 16",
+            required: false,
+            min: Some(0),
+            max: Some(MAX_EXPECT_ITEMS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "expect_changed",
+            kind: SpecInputKind::Strings,
+            description: "Globs that at least one changed path must match, at most 16",
+            required: false,
+            min: Some(0),
+            max: Some(MAX_EXPECT_ITEMS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "forbid_changed",
+            kind: SpecInputKind::Strings,
+            description: "Globs that no changed path may match, at most 16",
+            required: false,
+            min: Some(0),
+            max: Some(MAX_EXPECT_ITEMS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "min_diff_bytes",
+            kind: SpecInputKind::Integer,
+            description: "Minimum exported diff size in bytes",
+            required: false,
+            min: Some(0),
+            max: Some(MAX_DIFF_BYTES as i64),
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "max_diff_bytes",
+            kind: SpecInputKind::Integer,
+            description: "Maximum exported diff size in bytes",
+            required: false,
+            min: Some(0),
+            max: Some(MAX_DIFF_BYTES as i64),
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "expect_mode",
+            kind: SpecInputKind::String,
+            description: "Unmet expectations: suspect adds an outcome note, fail fails the run",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "requires",
+            kind: SpecInputKind::Strings,
+            description: "Node labels required by this job, at most 8",
+            required: false,
+            min: Some(0),
+            max: Some(MAX_REQUIRES_LABELS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "tolerates",
+            kind: SpecInputKind::Strings,
+            description: "Node taints this job tolerates, at most 8",
+            required: false,
+            min: Some(0),
+            max: Some(MAX_TOLERATES as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "priority",
+            kind: SpecInputKind::Integer,
+            description: "Dispatch priority, 0 (lowest) to 9 (highest); defaults to 5",
+            required: false,
+            min: Some(MIN_PRIORITY as i64),
+            max: Some(MAX_PRIORITY as i64),
+            default: Some(SpecDefault::Int(DEFAULT_PRIORITY as i64)),
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "group",
+            kind: SpecInputKind::String,
+            description: "Concurrency group name, 1-64 chars from A-Z a-z 0-9 . _ -",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "allow_spawn",
+            kind: SpecInputKind::Boolean,
+            description: "Let this job's harness submit children through its scoped socket",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "spawn_inherit",
+            kind: SpecInputKind::Boolean,
+            description: "Let children of this job submit their own children",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "spawn_repos",
+            kind: SpecInputKind::Strings,
+            description: "Repositories a child may use instead of this job's repo, at most 16",
+            required: false,
+            min: Some(0),
+            max: Some(MAX_SPAWN_REPOS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "workspace",
+            kind: SpecInputKind::String,
+            description: "Workspace policy: ephemeral, keep_on_failure or keep; omit to use the node default",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+        SpecInput {
+            name: "cache_dirs",
+            kind: SpecInputKind::Strings,
+            description: "Directories kept inside the workspace as build caches, at most 16",
+            required: false,
+            min: Some(0),
+            max: Some(MAX_CACHE_DIRS as i64),
+            default: None,
+            spec_bounds: true,
+        },
+        SpecInput {
+            name: "key",
+            kind: SpecInputKind::String,
+            description: "Idempotency key; derived from the spec when absent",
+            required: false,
+            min: None,
+            max: None,
+            default: None,
+            spec_bounds: false,
+        },
+    ];
+
+    /// Looks up one input by name, for callers building a schema from the table.
+    pub const fn input(name: &str) -> &'static SpecInput {
+        let mut index = 0;
+        while index < Self::INPUTS.len() {
+            let candidate = &Self::INPUTS[index];
+            if const_str_eq(candidate.name, name) {
+                return candidate;
+            }
+            index += 1;
+        }
+        panic!("unknown spec input");
+    }
+
     /// Checks every field, returning the first fault with the field it belongs to.
     pub fn validate(&self) -> Result<(), JobSpecError> {
         self.source.validate()?;

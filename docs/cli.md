@@ -216,22 +216,24 @@ A successful reply carries text and `structuredContent`:
 | `lu_graph` | none | Dependency graph of unfinished jobs. |
 | `lu_result` | `id`, `offset?`, `max_bytes?` 1–32768, default 24576 | Summary, report, diff stats and a page of diff text. |
 | `lu_drafts` | `limit?` 1–100, default 20 | Operator-only draft inventory; job-scoped agent paths cannot see drafts. |
-| `lu_submit` | `repo`, `ref`, `task`; optional `provider`, `model`, `priority`, `group`, `require`, `fallbacks`, `collect`, `include_failed`, `on_conflict`, `on_stuck`, `stuck_after`/`stuck_after_secs`, `after`, `after_keys`, `timeout`/`timeout_secs`, `idle_timeout`/`idle_timeout_secs`, `harness`, expectation fields, `key` | Submit one job. |
-| `lu_submit_many` | `jobs[]` 1–12 with `name`, `repo`, `ref`, `task`, optional scheduling and spec fields, and `after_names` | Submit named jobs in order. |
+| `lu_submit` | `repo`, `ref`, `task`; optional `provider`, `model`, `priority`, `group`, `requires`, `tolerates`, `fallbacks`, `allow_empty`, `allow_spawn`, `spawn_inherit`, `spawn_repos`, `workspace`, `cache_dirs`, `collect`, `include_failed`, `on_conflict`, `on_stuck`, `stuck_after`/`stuck_after_secs`, `after`, `after_keys`, `timeout`/`timeout_secs`, `idle_timeout`/`idle_timeout_secs`, `harness`, expectation fields, `key` | Submit one job. |
+| `lu_submit_many` | `jobs[]` 1–12 with `name`, `repo`, `ref`, `task` and the same spec fields as `lu_submit`, plus `after_names` | Submit named jobs in order. |
 | `lu_submit_batch` | `path`, `key_prefix`; optional `repo`, `ref`, `defaults`, `chain`, `max_parallel`, `dry_run` | Submit one job per task in a directory or checklist on the MCP host; see [Batches](#batches). |
 | `lu_cancel` | `id` | Request cancellation. Destructive. |
 | `lu_retry` | `id`; optional spec fields as on `lu_submit` | Requeue a terminal job in place, keeping its id. |
 | `lu_drain`, `lu_undrain` | `node` | Stop or resume assigning jobs to a node. Destructive. |
 | `lu_uncordon` | `node`, `provider?` | Clear one or all cordons on a node. Destructive. |
 
-`require` holds at most 8 labels, `fallbacks` at most 4 choices, and `after`/`after_keys`/
-`after_names` at most 16 entries. Timeouts are 1–86400 seconds; `timeout` and `idle_timeout` win
-over their `_secs` spellings. `collect` selects `none`, `files`, `apply` or `both`, and `harness`
-defaults to `opencode`. Expectation lists hold at most 16 entries; `expect_mode` is `suspect` or
-`fail`. `priority` is 0 to 9 (default 5) and `group` is a 1–64 character concurrency group.
-`on_stuck` is `none`, `cancel` or `retry`, with `stuck_after` from 60 to 86400 seconds.
-On `lu_retry`, absent fields inherit the source spec; present lists replace stored lists and
-present bounds or modes are set.
+Spec fields, bounds and defaults come from one table shared with `lu submit`. `requires` and
+`tolerates` hold at most 8 entries; `spawn_repos` and `cache_dirs` at most 16. `fallbacks` holds at
+most 4 choices, and `after`/`after_keys`/`after_names` at most 16 entries. Timeouts are 1–86400
+seconds; `timeout` and `idle_timeout` win over their `_secs` spellings. `collect` selects `none`,
+`files`, `apply` or `both`, and `harness` defaults to `opencode`. Expectation lists hold at most 16
+entries; `expect_mode` is `suspect` or `fail`. `priority` is 0 to 9 (default 5) and `group` is a
+1–64 character concurrency group. `on_stuck` is `none`, `cancel` or `retry`, with `stuck_after`
+from 60 to 86400 seconds. `workspace` selects `ephemeral`, `keep_on_failure` or `keep`. On
+`lu_retry`, absent fields inherit the source spec; present lists replace stored lists and present
+bounds or modes are set.
 
 ```json
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lu_submit","arguments":{"repo":"/srv/app","ref":"main","task":"run the test suite"}}}
