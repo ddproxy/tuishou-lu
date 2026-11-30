@@ -21,4 +21,4 @@ RUN 1 · │ QUE 1 · │ BUSY 1 · │ PROV 4 ·
 │                                                                                                                                                                                                      │
 └01AAAA  running  alpha/one  main  a short title───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 live, update 1, 0s ago
-↑↓/jk node  s/S/r/click sort  Tab focus  d drain  g graph  p pause  q quit
+↑↓/jk node  s/S/r/click sort  Tab focus  d drain  x proc  g graph  p pause  q quit

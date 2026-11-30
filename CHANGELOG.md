@@ -7,6 +7,9 @@ versioning.
 
 ### Added
 
+- `lu top` flags node version mismatch with `!` and orange text.
+- `lu top` process pane shows selected node process tree, CPU/RSS sort and scroll.
+- `lu top` process pane draws load and memory sparklines from node samples.
 - `[agent.harness_profiles]` names validated command profiles; a job's `harness` selects one.
 - Profiles compile argv, wrappers, placeholders, env, secret_env, stdin, result files and output markers.
 - `scripts/check-harness-profiles.sh` proves validation, exact argv, stdin and fake-harness behaviour.

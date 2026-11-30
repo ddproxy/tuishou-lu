@@ -278,46 +278,77 @@ pub fn run_live(
         terminal.draw(|frame| layout = render::draw_with_tables(frame, &view, &mut tables))?;
         if event::poll(POLL)? {
             match event::read()? {
-                Event::Key(key) if handle_sort_key(key, &view, &mut tables, &layout) => {}
-                Event::Key(key) => match action_for(key) {
-                    Some(Action::Quit) => break,
-                    Some(Action::Escape) => {
-                        if dashboard.close_process_pane() {
-                            request(Request::ProcessPane { target: None });
-                        } else if !dashboard.close_log() {
-                            break;
+                Event::Key(key)
+                    if !dashboard.process_pane_open()
+                        && handle_sort_key(key, &view, &mut tables, &layout) => {}
+                Event::Key(key) => {
+                    if dashboard.process_pane_open() {
+                        match (key.code, key.modifiers) {
+                            (KeyCode::Char('c'), KeyModifiers::NONE) => {
+                                dashboard.cycle_process_sort();
+                                continue;
+                            }
+                            (KeyCode::Char('C'), _)
+                                if key.modifiers.contains(KeyModifiers::SHIFT) =>
+                            {
+                                dashboard.reverse_process_sort();
+                                continue;
+                            }
+                            _ => {}
                         }
                     }
-                    Some(Action::TogglePause) => dashboard.toggle_pause(Instant::now()),
-                    Some(Action::MoveUp) => dashboard.move_selection(false),
-                    Some(Action::MoveDown) => dashboard.move_selection(true),
-                    Some(Action::MoveParent) => dashboard.move_graph(Step::Parent),
-                    Some(Action::MoveChild) => dashboard.move_graph(Step::Child),
-                    Some(Action::Home) => dashboard.move_graph(Step::First),
-                    Some(Action::End) => dashboard.move_graph(Step::Last),
-                    Some(Action::ToggleFocus) => dashboard.toggle_focus(),
-                    Some(Action::ToggleFocusBack) => dashboard.toggle_focus_back(),
-                    Some(Action::OpenLog) => {
-                        if let Some(job_id) = dashboard.open_selected_log() {
-                            request(Request::Log { job_id });
+                    match action_for(key) {
+                        Some(Action::Quit) => break,
+                        Some(Action::Escape) => {
+                            if dashboard.close_process_pane() {
+                                request(Request::ProcessPane { target: None });
+                            } else if !dashboard.close_log() {
+                                break;
+                            }
                         }
-                    }
-                    Some(Action::Drain) => {
-                        if let Some(drain) = dashboard.request_drain(Instant::now()) {
-                            request(Request::Drain {
-                                node: drain.node,
-                                drain: drain.drain,
-                            });
+                        Some(Action::TogglePause) => dashboard.toggle_pause(Instant::now()),
+                        Some(Action::MoveUp) => {
+                            if dashboard.process_pane_open() {
+                                dashboard.scroll_process(false);
+                            } else {
+                                dashboard.move_selection(false);
+                            }
                         }
-                    }
-                    Some(Action::ToggleGraph) => dashboard.toggle_graph(),
-                    Some(Action::ToggleProcess) => {
-                        if let Some(target) = dashboard.toggle_process_pane() {
-                            request(Request::ProcessPane { target });
+                        Some(Action::MoveDown) => {
+                            if dashboard.process_pane_open() {
+                                dashboard.scroll_process(true);
+                            } else {
+                                dashboard.move_selection(true);
+                            }
                         }
+                        Some(Action::MoveParent) => dashboard.move_graph(Step::Parent),
+                        Some(Action::MoveChild) => dashboard.move_graph(Step::Child),
+                        Some(Action::Home) => dashboard.move_graph(Step::First),
+                        Some(Action::End) => dashboard.move_graph(Step::Last),
+                        Some(Action::ToggleFocus) => dashboard.toggle_focus(),
+                        Some(Action::ToggleFocusBack) => dashboard.toggle_focus_back(),
+                        Some(Action::OpenLog) => {
+                            if let Some(job_id) = dashboard.open_selected_log() {
+                                request(Request::Log { job_id });
+                            }
+                        }
+                        Some(Action::Drain) => {
+                            if let Some(drain) = dashboard.request_drain(Instant::now()) {
+                                request(Request::Drain {
+                                    node: drain.node,
+                                    drain: drain.drain,
+                                });
+                            }
+                        }
+                        Some(Action::ToggleGraph) => dashboard.toggle_graph(),
+                        Some(Action::ToggleProcess) => {
+                            if let Some(target) = dashboard.toggle_process_pane() {
+                                request(Request::ProcessPane { target });
+                            }
+                        }
+                        None => {}
                     }
-                    None => {}
-                },
+                }
                 Event::Mouse(mouse_event) => {
                     if let Some(action) = mouse.handle(mouse_event, &layout, &view, Instant::now())
                     {
