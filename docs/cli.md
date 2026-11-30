@@ -272,7 +272,8 @@ have ANSI sequences removed.
 ### Scoped MCP: `ting mcp`
 
 `ting mcp` is a separate stdio server for a harness inside a job. It reads `LU_JOB_SOCKET`, the
-agent's per-job Unix socket, and sends no operator or agent token. An opencode configuration uses:
+agent's per-job Unix socket, and `LU_JOB_SCOPE_CAPABILITY`, that lease's socket capability; it
+refuses to start without either. It sends no operator or agent token. An opencode configuration uses:
 
 ```toml
 mcp = { lu = { command = ["ting","mcp"] } }

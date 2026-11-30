@@ -1246,8 +1246,10 @@ impl Agent {
         // The compiler already sets this in production; scripted builders need it too.
         command = command.cwd(staged.path());
         if let Some(socket) = &job_socket {
-            // Nothing else is added: no controller URL, no token, no config path.
+            // Nothing else is added: no controller URL, no token, no config path. The capability
+            // authenticates this lease on the socket; it is not a controller credential.
             command = command.env("LU_JOB_SOCKET", socket.path().to_path_buf());
+            command = command.env("LU_JOB_SCOPE_CAPABILITY", socket.capability());
         }
 
         let mut running = Supervisor::spawn(
