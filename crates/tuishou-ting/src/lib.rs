@@ -15,6 +15,7 @@ pub mod mcp;
 mod probes;
 mod proc;
 pub mod scope;
+mod state;
 mod workspaces;
 
 use std::collections::BTreeMap;
@@ -40,13 +41,14 @@ use lu_staging::{
     ApplyError, ConflictPolicy, ExportedDiff, Source, StackPolicy, StageRequest, StagedDir, Staging,
 };
 use lu_supervise::{
-    harness_command, CommandSpec, HarnessCommandContext, Limits, Outcome as SuperviseOutcome,
-    Supervisor,
+    harness_command, process_alive, scope_active, scope_main_pid, stop_orphan, CommandSpec,
+    HarnessCommandContext, Limits, Outcome as SuperviseOutcome, Running, Supervisor,
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use logs::{upload_loop, LogUpload, Tail};
+use state::{SavedRun, SavedScope, StateGuard, StateStore};
 use workspaces::{FsDeleter, RealClock, Registry};
 
 /// Version reported as the node's `agent_version` and by the scoped MCP server.
@@ -307,6 +309,10 @@ pub struct Agent {
     /// Owns every workspace tree and its retention counters. Deletions run on the sweeper, never
     /// on the poll loop that starts jobs.
     workspaces: Arc<Registry>,
+    /// Private local record of the harness this agent is running.
+    state: StateStore,
+    /// Simulates an abrupt process exit immediately after a harness is recorded.
+    restart_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Agent {
@@ -318,6 +324,10 @@ impl Agent {
             .map_err(|error| AgentError::Config(format!("name: {error}")))?;
         let work_dir = PathBuf::from(&config.work_dir);
         create_work_dir(&work_dir)?;
+        let state = StateStore::new(&work_dir);
+        state
+            .prepare()
+            .map_err(|error| AgentError::Config(format!("harness state: {error}")))?;
         let workspace_config = config.workspace.clone().unwrap_or_default();
         let default_policy = workspace_config
             .default_policy()
@@ -429,6 +439,8 @@ impl Agent {
             housekeeper,
             gc_counters,
             workspaces,
+            state,
+            restart_hook: None,
         })
     }
 
@@ -447,6 +459,17 @@ impl Agent {
         F: Fn(&HarnessInvocation) -> Result<CommandSpec, String> + Send + Sync + 'static,
     {
         self.builder = Arc::new(builder);
+        self
+    }
+
+    /// Calls `hook` once, after a harness is spawned and its state is recorded. The
+    /// agent then leaves that harness running so a new agent can adopt it.
+    #[doc(hidden)]
+    pub fn with_restart_for_tests<F>(mut self, hook: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.restart_hook = Some(Arc::new(hook));
         self
     }
 
@@ -488,6 +511,90 @@ impl Agent {
         self.housekeeper.as_mut()
     }
 
+    /// Validates the local record and re-adopts one still-running harness. Every
+    /// refusal stops the recorded process group and removes the state, so an
+    /// old epoch can never continue under a new agent.
+    async fn adopt_before_start(&self) -> Option<(SavedRun, Running)> {
+        let mut adopted = None;
+        for saved in self.state.load_all() {
+            let Some(job_id) = saved.job_id() else {
+                self.refuse_adoption(&saved, "invalid job id");
+                continue;
+            };
+            let scope = saved.scope.as_ref().map(SavedScope::to_scope);
+            let in_work_dir = saved.cwd.parent() == Some(self.work_dir.as_path())
+                && saved
+                    .cwd
+                    .file_name()
+                    .is_some_and(|name| name == job_id.as_str());
+            let staged = in_work_dir && saved.cwd.join(".git").join("lu-staged").is_file();
+            let current_process = saved.pid != 0
+                && saved.pid == saved.pgid
+                && process_alive(saved.pid)
+                && scope.as_ref().is_none_or(|scope| {
+                    scope_active(scope) && scope_main_pid(scope) == Some(saved.pid)
+                });
+            if !staged
+                || !current_process
+                || !saved.task_file.exists()
+                || !self.harness_profiles.contains_key(&saved.spec.harness)
+            {
+                self.refuse_adoption(&saved, "the recorded harness is no longer usable");
+                continue;
+            }
+            // Renew with the recorded epoch before touching the harness: a stale
+            // epoch, a cancel request or a lost lease all refuse adoption.
+            match self.controller.renew(&job_id, saved.epoch).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.refuse_adoption(&saved, "the controller asked to cancel");
+                    continue;
+                }
+                Err(error) => {
+                    warn!(
+                        job = %job_id,
+                        error = %printable(&error.to_string()),
+                        "renew refused adoption"
+                    );
+                    self.refuse_adoption(&saved, "the lease is not current");
+                    continue;
+                }
+            }
+            let remaining =
+                Duration::from_secs(saved.spec.timeout_secs).saturating_sub(saved.elapsed());
+            if remaining.is_zero() || adopted.is_some() {
+                self.refuse_adoption(&saved, "the recorded run has ended");
+                continue;
+            }
+            let policy = self.workspaces.resolve_policy(saved.spec.workspace);
+            self.workspaces.register(&job_id, saved.epoch, policy);
+            let running = Supervisor::adopt(
+                saved.pid,
+                saved.pgid,
+                saved.log_file.clone(),
+                saved.offset,
+                scope,
+                Limits {
+                    wall_timeout: remaining,
+                    idle_output_timeout: saved.spec.idle_timeout_secs.map(Duration::from_secs),
+                    max_output_bytes: MAX_HARNESS_OUTPUT,
+                    grace: STOP_GRACE,
+                },
+            );
+            info!(job = %job_id, epoch = saved.epoch, "adopted a running harness");
+            adopted = Some((saved, running));
+        }
+        adopted
+    }
+
+    fn refuse_adoption(&self, saved: &SavedRun, reason: &str) {
+        warn!(job = %saved.job_id, "not adopting harness: {}", printable(reason));
+        stop_orphan(saved.pgid, saved.scope.as_ref().map(SavedScope::to_scope));
+        if let Some(job_id) = saved.job_id() {
+            self.state.remove(&job_id);
+        }
+    }
+
     /// Runs until `shutdown` resolves. A shutdown while a job is running stops the harness,
     /// reports a node failure, and resolves successfully.
     pub async fn run<F>(self, shutdown: F) -> Result<(), AgentError>
@@ -496,6 +603,12 @@ impl Agent {
     {
         let mut this = self;
         let mut shutdown = Box::pin(shutdown);
+        let adopted = this.adopt_before_start().await;
+        let adopted_ids: Vec<lu_staging::JobId> = adopted
+            .iter()
+            .filter_map(|(saved, _)| saved.job_id())
+            .filter_map(|id| lu_staging::JobId::new(id.as_str()).ok())
+            .collect();
         let mut backoff = Backoff::new();
         // Probes are independent of polling: their last result is read when a heartbeat is built.
         let _probe_tasks: Vec<AbortOnDrop> = this
@@ -539,12 +652,12 @@ impl Agent {
             }))
         };
         // The workspace registry lives in memory, so after a restart every tree an earlier run
-        // staged is unreferenced: nothing would ever delete it, and a retry of the same job id
-        // would be refused because its directory exists. The service manager has already stopped
-        // the earlier run's harness, and only directories this agent staged are touched.
+        // staged is unreferenced. Trees behind an adopted harness are kept; all other trees this
+        // agent staged are removed so a retry is not refused by a leftover directory.
         {
             let staging = this.staging.clone();
-            match tokio::task::spawn_blocking(move || staging.clean_all_except(&[])).await {
+            match tokio::task::spawn_blocking(move || staging.clean_all_except(&adopted_ids)).await
+            {
                 Ok(Ok(())) => info!("cleared workspaces left by an earlier run"),
                 Ok(Err(error)) => {
                     warn!(%error, "could not clear workspaces left by an earlier run")
@@ -554,6 +667,14 @@ impl Agent {
         }
         info!(node = %this.node, work_dir = %this.work_dir.display(), "agent started");
         this.housekeep(false);
+        if let Some((saved, running)) = adopted {
+            let end = this.resume_run(saved, running, shutdown.as_mut()).await?;
+            this.release_pending();
+            if end == JobEnd::Shutdown {
+                return Ok(());
+            }
+            this.housekeep(false);
+        }
         loop {
             let request = this.poll_request(HarnessState::Idle, POLL_WAIT_SECS);
             let polled = {
@@ -753,7 +874,7 @@ impl Agent {
         spec: JobSpec,
         assigned_provider: Option<String>,
         assigned_model: Option<String>,
-        mut shutdown: Pin<&mut F>,
+        shutdown: Pin<&mut F>,
     ) -> Result<JobEnd, AgentError>
     where
         F: Future<Output = ()> + Send,
@@ -772,7 +893,7 @@ impl Agent {
             task_file: shared_task.as_ref().map(|(path, _)| path.clone()),
             armed: true,
         };
-        let workspace = WorkspaceFinish::new(&self.workspaces, job_id.clone());
+        let mut workspace = WorkspaceFinish::new(&self.workspaces, job_id.clone());
         if let Err(error) = spec.validate() {
             let summary = format!("invalid job spec: {error}");
             self.complete_failure(
@@ -1262,6 +1383,12 @@ impl Agent {
             command = command.env("LU_JOB_SCOPE_CAPABILITY", socket.capability());
         }
 
+        let log_file = self.state.log_path(&job_id);
+        command = command.log_file(&log_file);
+        if let Some((uid, gid)) = self.harness_owner {
+            command = command.log_owner(uid, gid);
+        }
+        let harness_started = Instant::now();
         let mut running = Supervisor::spawn(
             command,
             Limits {
@@ -1271,7 +1398,153 @@ impl Agent {
                 grace: STOP_GRACE,
             },
         );
-        let harness_started = Instant::now();
+        let saved = SavedRun {
+            job_id: job_id.to_string(),
+            epoch,
+            spec: spec.clone(),
+            model: model.clone(),
+            provider: provider.clone(),
+            applied_inputs: applied.clone(),
+            started_millis: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64),
+            cwd: staged.path().to_path_buf(),
+            task_file: task_file.clone(),
+            log_file,
+            offset: 0,
+            pid: running.pid().unwrap_or(0),
+            pgid: running.process_group().unwrap_or(0),
+            scope: running.scope().map(SavedScope::from_scope),
+        };
+        if let Err(error) = self.state.save(&saved) {
+            warn!(
+                job = %job_id,
+                error = %printable(&error.to_string()),
+                "could not record the harness state"
+            );
+            running.stop();
+            self.complete_failure(
+                &job_id,
+                epoch,
+                "could not record the harness state",
+                FailureClass::Node,
+                &workspace,
+            )
+            .await?;
+            return Ok(JobEnd::Finished);
+        }
+        let mut state_guard = StateGuard::new(self.state.clone(), job_id.clone());
+        if let Some(hook) = self.restart_hook.clone() {
+            hook();
+            running.detach();
+            workspace.detach();
+            state_guard.disarm();
+            return Ok(JobEnd::Finished);
+        }
+        self.run_harness(
+            job_id,
+            epoch,
+            spec,
+            model,
+            provider,
+            profile,
+            staged,
+            workspace,
+            harness_started,
+            applied,
+            stuck,
+            running,
+            saved,
+            state_guard,
+            shutdown,
+        )
+        .await
+    }
+
+    /// Resumes a harness recorded by an earlier agent process.
+    async fn resume_run<F>(
+        &self,
+        saved: SavedRun,
+        running: Running,
+        mut shutdown: Pin<&mut F>,
+    ) -> Result<JobEnd, AgentError>
+    where
+        F: Future<Output = ()> + Send,
+    {
+        let Some(job_id) = saved.job_id() else {
+            stop_orphan(saved.pgid, saved.scope.as_ref().map(SavedScope::to_scope));
+            return Ok(JobEnd::Finished);
+        };
+        let Some(profile) = self.harness_profiles.get(&saved.spec.harness).cloned() else {
+            self.refuse_adoption(&saved, "the harness profile is no longer configured");
+            return Ok(JobEnd::Finished);
+        };
+        let staged = StagedDir::open(saved.cwd.clone());
+        let workspace = WorkspaceFinish::new(&self.workspaces, job_id.clone());
+        let cleanup = Cleanup {
+            staging: &self.staging,
+            job_id: job_id.to_string(),
+            task_file: Some(saved.task_file.clone()),
+            armed: false,
+        };
+        let _cleanup = cleanup;
+        let state_guard = StateGuard::new(self.state.clone(), job_id.clone());
+        let started = Instant::now()
+            .checked_sub(saved.elapsed())
+            .unwrap_or_else(Instant::now);
+        let stuck = effective_stuck(
+            saved.spec.on_stuck,
+            saved.spec.stuck_after_secs,
+            self.default_on_stuck,
+            self.default_stuck_after_secs,
+        )
+        .map(|(policy, after_secs)| (policy, self.stuck_after_override.unwrap_or(after_secs)));
+        let result = self
+            .run_harness(
+                job_id,
+                saved.epoch,
+                saved.spec.clone(),
+                saved.model.clone(),
+                saved.provider.clone(),
+                profile,
+                staged,
+                workspace,
+                started,
+                saved.applied_inputs.clone(),
+                stuck,
+                running,
+                saved,
+                state_guard,
+                shutdown.as_mut(),
+            )
+            .await;
+        result
+    }
+
+    /// Streams, guards and completes one harness run. Both a fresh spawn and an
+    /// adopted process use this path so their log, heartbeat and verdict match.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_harness<F>(
+        &self,
+        job_id: JobId,
+        epoch: u64,
+        spec: JobSpec,
+        model: Option<String>,
+        provider: Option<String>,
+        profile: ResolvedHarnessProfile,
+        staged: StagedDir,
+        workspace: WorkspaceFinish<'_>,
+        started: Instant,
+        applied: Vec<AppliedInput>,
+        stuck: Option<(StuckPolicy, u64)>,
+        mut running: Running,
+        mut saved: SavedRun,
+        _state_guard: StateGuard,
+        mut shutdown: Pin<&mut F>,
+    ) -> Result<JobEnd, AgentError>
+    where
+        F: Future<Output = ()> + Send,
+    {
         let mut output = running.output();
         let observation = if proc::enabled() {
             running.process_group().map(|pgid| {
@@ -1402,6 +1675,10 @@ impl Agent {
                 chunk = output.recv() => {
                     match chunk {
                         Some(chunk) => {
+                            saved.offset = running.log_offset();
+                            if let Err(error) = self.state.save(&saved) {
+                                warn!(job = %job_id, error = %printable(&error.to_string()), "could not update harness state");
+                            }
                             if let Some(observation) = &observation {
                                 observation
                                     .lock()
@@ -1617,7 +1894,7 @@ impl Agent {
         }
 
         let text = tail.text();
-        let elapsed = harness_started.elapsed();
+        let elapsed = started.elapsed();
         let crashed = harness_crash(&outcome, &text, elapsed);
         if crashed {
             self.harness_ok.store(false, Ordering::SeqCst);
@@ -1978,7 +2255,7 @@ struct Finish<'a> {
 }
 
 /// One collected input's apply outcome, shared by the job summary, `INDEX.md`, and `meta.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AppliedInput {
     pub(crate) job_id: String,
     pub(crate) name: String,
@@ -2235,6 +2512,15 @@ impl<'a> WorkspaceFinish<'a> {
         *done = true;
         drop(done);
         self.workspaces.finish(&self.job_id, outcome);
+    }
+
+    /// Leaves the tree for a later agent to adopt. Used only by the restart seam.
+    #[doc(hidden)]
+    fn detach(&mut self) {
+        *self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     }
 }
 

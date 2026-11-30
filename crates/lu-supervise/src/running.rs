@@ -1,22 +1,33 @@
 use std::io::ErrorKind;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::process::{kill_process_group, Pid, Signal};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::fs::File as AsyncFile;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::JoinHandle;
 
-use crate::command::{build, CommandSpec};
+use crate::command::{build, open_log, CommandSpec};
 use crate::limits::Limits;
 use crate::output::{OutputChunk, OutputState, Stream, MAX_CHUNK};
+use crate::scope::{self, ScopeInfo};
 
 /// Output buffered between a pipe reader and a slow consumer. Small on purpose:
 /// it bounds memory, and the reader waits when it is full.
 const CHANNEL_CAPACITY: usize = 16;
+
+/// How often an adopted run checks whether the harness is still alive.
+const ADOPT_POLL: Duration = Duration::from_millis(100);
+
+/// How long a file reader may remain after its run ends before it is aborted.
+const READER_DRAIN: Duration = Duration::from_millis(500);
 
 /// How a supervised process ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,35 +52,50 @@ pub enum Outcome {
 pub struct Supervisor;
 
 impl Supervisor {
-    /// Starts `spec` under `limits` in its own process group.
+    /// Starts `spec` under `limits` in its own process group, and in a transient
+    /// scope when a systemd manager is reachable.
     ///
     /// A spawn failure is not an error here: it is reported by the returned
-    /// [`Running::wait`] as [`Outcome::SpawnFailed`].
+    /// [`Running::wait`] as [`Outcome::SpawnFailed`]. When `spec` names a log
+    /// file, the child's final status is also written beside it so an adopted
+    /// run can report the same verdict.
     pub fn spawn(spec: CommandSpec, limits: Limits) -> Running {
         let stdin_bytes = spec.stdin.clone();
-        let mut command = build(&spec);
+        let (stdout, stderr) = match open_log(&spec) {
+            Ok(stdio) => stdio,
+            Err(error) => return failed(error.to_string()),
+        };
+        let mut command = build(&spec, stdout, stderr);
         let (out_tx, out_rx) = mpsc::channel::<OutputChunk>(CHANNEL_CAPACITY);
-        let control = Arc::new(Control {
-            stop: Notify::new(),
-            reaped: AtomicBool::new(false),
-        });
+        let control = Arc::new(Control::default());
 
         match command.spawn() {
             Ok(mut child) => {
-                let pgid = child
-                    .id()
+                let pid = child.id();
+                let pgid = pid
                     .and_then(|id| i32::try_from(id).ok())
                     .and_then(Pid::from_raw);
+                let scope = pgid.and_then(|pgid| {
+                    u32::try_from(pgid.as_raw_pid())
+                        .ok()
+                        .and_then(scope::attach)
+                });
                 let stdout = child.stdout.take();
                 let stderr = child.stderr.take();
                 let stdin = child.stdin.take();
                 let (trip_tx, trip_rx) = mpsc::unbounded_channel();
                 let (outcome_tx, outcome_rx) = oneshot::channel();
-                match pgid {
-                    Some(pgid) => {
+                match (pid, pgid) {
+                    (Some(pid), Some(pgid)) => {
                         let max_output_bytes = limits.max_output_bytes;
+                        let log_file = spec.log_file.clone();
+                        let log_path = log_file.clone();
+                        let status_file = log_file.as_deref().map(status_path);
+                        let log_offset = Arc::new(AtomicU64::new(0));
+                        let done = Arc::new(AtomicBool::new(false));
                         let job = Job {
                             child,
+                            pid,
                             pgid,
                             limits,
                             control: Arc::clone(&control),
@@ -82,6 +108,12 @@ impl Supervisor {
                             stderr,
                             stdin,
                             stdin_bytes,
+                            log_file,
+                            log_path,
+                            status_file,
+                            log_offset: Arc::clone(&log_offset),
+                            scope: scope.clone(),
+                            done: Arc::clone(&done),
                         };
                         tokio::spawn(supervise(job));
                         Running {
@@ -89,11 +121,16 @@ impl Supervisor {
                             outcome_rx: Some(outcome_rx),
                             outcome: None,
                             control,
+                            pid: Some(pid),
                             pgid: Some(pgid),
+                            scope,
+                            log_file: spec.log_file,
+                            log_offset,
                             finished: false,
+                            detached: false,
                         }
                     }
-                    None => {
+                    _ => {
                         // No pid means no process group to signal; treat it as a failure.
                         drop(child);
                         let _ = outcome_tx
@@ -103,25 +140,95 @@ impl Supervisor {
                             outcome_rx: Some(outcome_rx),
                             outcome: None,
                             control,
+                            pid: None,
                             pgid: None,
+                            scope: None,
+                            log_file: None,
+                            log_offset: Arc::new(AtomicU64::new(0)),
                             finished: false,
+                            detached: false,
                         }
                     }
                 }
             }
-            Err(error) => {
-                drop(out_tx);
-                Running {
-                    out_rx: Some(out_rx),
-                    outcome_rx: None,
-                    outcome: Some(Outcome::SpawnFailed(error.to_string())),
-                    control,
-                    pgid: None,
-                    finished: false,
-                }
-            }
+            Err(error) => failed(error.to_string()),
         }
     }
+
+    /// Re-adopts a harness started by an earlier supervisor.
+    ///
+    /// The caller must first prove that the job's epoch is still current. The
+    /// adopted handle tails `log_file` from `offset`, watches `pid` and `pgid`,
+    /// and reuses `scope` for validation and stopping. Its final status comes
+    /// from the sidecar written by the earlier supervisor.
+    pub fn adopt(
+        pid: u32,
+        pgid: u32,
+        log_file: PathBuf,
+        offset: u64,
+        scope: Option<ScopeInfo>,
+        limits: Limits,
+    ) -> Running {
+        let (out_tx, out_rx) = mpsc::channel::<OutputChunk>(CHANNEL_CAPACITY);
+        let control = Arc::new(Control::default());
+        let (trip_tx, trip_rx) = mpsc::unbounded_channel();
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let log_offset = Arc::new(AtomicU64::new(offset));
+        let done = Arc::new(AtomicBool::new(false));
+        let max_output_bytes = limits.max_output_bytes;
+        let task = Adopted {
+            pid,
+            pgid,
+            status_file: status_path(&log_file),
+            log_file: log_file.clone(),
+            offset,
+            limits,
+            control: Arc::clone(&control),
+            state: Arc::new(OutputState::with_offset(max_output_bytes, offset)),
+            out_tx,
+            trip_tx,
+            trip_rx,
+            outcome_tx,
+            log_offset: Arc::clone(&log_offset),
+            scope: scope.clone(),
+            done: Arc::clone(&done),
+        };
+        tokio::spawn(watch_adopted(task));
+        Running {
+            out_rx: Some(out_rx),
+            outcome_rx: Some(outcome_rx),
+            outcome: None,
+            control,
+            pid: Some(pid),
+            pgid: u32_to_pid(pgid),
+            scope,
+            log_file: Some(log_file),
+            log_offset,
+            finished: false,
+            detached: false,
+        }
+    }
+}
+
+fn failed(message: String) -> Running {
+    let (_out_tx, out_rx) = mpsc::channel(1);
+    Running {
+        out_rx: Some(out_rx),
+        outcome_rx: None,
+        outcome: Some(Outcome::SpawnFailed(message)),
+        control: Arc::new(Control::default()),
+        pid: None,
+        pgid: None,
+        scope: None,
+        log_file: None,
+        log_offset: Arc::new(AtomicU64::new(0)),
+        finished: false,
+        detached: false,
+    }
+}
+
+fn u32_to_pid(id: u32) -> Option<Pid> {
+    i32::try_from(id).ok().and_then(Pid::from_raw)
 }
 
 /// A handle to a running child.
@@ -130,8 +237,13 @@ pub struct Running {
     outcome_rx: Option<oneshot::Receiver<Outcome>>,
     outcome: Option<Outcome>,
     control: Arc<Control>,
+    pid: Option<u32>,
     pgid: Option<Pid>,
+    scope: Option<ScopeInfo>,
+    log_file: Option<PathBuf>,
+    log_offset: Arc<AtomicU64>,
     finished: bool,
+    detached: bool,
 }
 
 impl Running {
@@ -146,19 +258,49 @@ impl Running {
         }
     }
 
+    /// The harness process id, or `None` when it never started.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
     /// The process group id the harness runs in, or `None` when it never started.
     pub fn process_group(&self) -> Option<u32> {
         self.pgid
             .and_then(|pgid| u32::try_from(pgid.as_raw_pid()).ok())
     }
 
-    /// Asks the supervisor to end the process group: terminate signal, grace
-    /// period, then forced-stop signal.
+    /// The transient scope, when one was attached.
+    pub fn scope(&self) -> Option<&ScopeInfo> {
+        self.scope.as_ref()
+    }
+
+    /// The file-backed output path, when this run can be re-adopted.
+    pub fn log_file(&self) -> Option<&Path> {
+        self.log_file.as_deref()
+    }
+
+    /// How many bytes the supervisor has tailed from the log file.
+    pub fn log_offset(&self) -> u64 {
+        self.log_offset.load(Ordering::Relaxed)
+    }
+
+    /// Asks the supervisor to end the scope and process group: terminate signal,
+    /// grace period, then forced-stop signal.
     pub fn stop(&self) {
+        if let Some(scope) = &self.scope {
+            scope::stop(scope);
+        }
         if self.control.reaped.load(Ordering::SeqCst) {
             return;
         }
         self.control.stop.notify_one();
+    }
+
+    /// Leaves the harness running when this handle is dropped. Used to simulate
+    /// an agent that exits without stopping its harness.
+    #[doc(hidden)]
+    pub fn detach(&mut self) {
+        self.detached = true;
     }
 
     /// Reports whether the supervisor has reaped the direct child and finished
@@ -195,10 +337,14 @@ impl Drop for Running {
         // supervisor normally does this, but it may already be gone. Once the
         // child has been reaped and the run is over, never signal the group:
         // the process id could have been recycled.
-        if !self.finished && !self.control.reaped.load(Ordering::SeqCst) {
-            if let Some(pgid) = self.pgid {
-                let _ = kill_process_group(pgid, Signal::KILL);
-            }
+        if self.detached || self.finished || self.control.reaped.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(scope) = &self.scope {
+            scope::stop(scope);
+        }
+        if let Some(pgid) = self.pgid {
+            let _ = kill_process_group(pgid, Signal::KILL);
         }
     }
 }
@@ -209,6 +355,7 @@ fn closed_channel() -> mpsc::Receiver<OutputChunk> {
     rx
 }
 
+#[derive(Default)]
 struct Control {
     stop: Notify,
     reaped: AtomicBool,
@@ -223,6 +370,7 @@ enum Trip {
 /// The owned state of one supervised run.
 struct Job {
     child: Child,
+    pid: u32,
     pgid: Pid,
     limits: Limits,
     control: Arc<Control>,
@@ -235,12 +383,39 @@ struct Job {
     stderr: Option<ChildStderr>,
     stdin: Option<ChildStdin>,
     stdin_bytes: Option<Vec<u8>>,
+    log_file: Option<PathBuf>,
+    log_path: Option<PathBuf>,
+    status_file: Option<PathBuf>,
+    log_offset: Arc<AtomicU64>,
+    scope: Option<ScopeInfo>,
+    done: Arc<AtomicBool>,
+}
+
+/// The state of a harness adopted from an earlier supervisor.
+struct Adopted {
+    pid: u32,
+    pgid: u32,
+    status_file: PathBuf,
+    log_file: PathBuf,
+    offset: u64,
+    limits: Limits,
+    control: Arc<Control>,
+    state: Arc<OutputState>,
+    out_tx: mpsc::Sender<OutputChunk>,
+    trip_tx: mpsc::UnboundedSender<Trip>,
+    trip_rx: mpsc::UnboundedReceiver<Trip>,
+    outcome_tx: oneshot::Sender<Outcome>,
+    log_offset: Arc<AtomicU64>,
+    scope: Option<ScopeInfo>,
+    done: Arc<AtomicBool>,
 }
 
 /// How the wait loop ended.
 enum Finish {
     /// The direct child was reaped.
     Status(std::io::Result<ExitStatus>),
+    /// The adopted process is gone and its sidecar is available.
+    Gone,
     /// Something else asked us to end the run.
     Reason(Outcome),
 }
@@ -248,6 +423,7 @@ enum Finish {
 async fn supervise(job: Job) {
     let Job {
         mut child,
+        pid: _pid,
         pgid,
         limits,
         control,
@@ -260,6 +436,12 @@ async fn supervise(job: Job) {
         stderr,
         stdin,
         stdin_bytes,
+        log_file,
+        log_path,
+        status_file,
+        log_offset,
+        scope,
+        done,
     } = job;
 
     let mut readers = Vec::new();
@@ -269,23 +451,35 @@ async fn supervise(job: Job) {
             let _ = pipe.shutdown().await;
         }));
     }
-    if let Some(stdout) = stdout {
-        readers.push(tokio::spawn(pump(
-            stdout,
-            Stream::Stdout,
+    if let Some(path) = log_file {
+        readers.push(tokio::spawn(pump_file(
+            path,
+            0,
             out_tx.clone(),
             Arc::clone(&state),
             trip_tx.clone(),
+            log_offset,
+            Arc::clone(&done),
         )));
-    }
-    if let Some(stderr) = stderr {
-        readers.push(tokio::spawn(pump(
-            stderr,
-            Stream::Stderr,
-            out_tx.clone(),
-            Arc::clone(&state),
-            trip_tx.clone(),
-        )));
+    } else {
+        if let Some(stdout) = stdout {
+            readers.push(tokio::spawn(pump(
+                stdout,
+                Stream::Stdout,
+                out_tx.clone(),
+                Arc::clone(&state),
+                trip_tx.clone(),
+            )));
+        }
+        if let Some(stderr) = stderr {
+            readers.push(tokio::spawn(pump(
+                stderr,
+                Stream::Stderr,
+                out_tx.clone(),
+                Arc::clone(&state),
+                trip_tx.clone(),
+            )));
+        }
     }
     // Close the output channel once the readers finish.
     drop(out_tx);
@@ -316,6 +510,17 @@ async fn supervise(job: Job) {
             // The direct child is gone; end any descendant still in the group.
             let _ = kill_process_group(pgid, Signal::KILL);
             let outcome = status_to_outcome(status);
+            // A short-lived harness can write a large file and exit before the tailer
+            // reads the excess. The file is authoritative for the output cap.
+            let outcome = if file_over_limit(log_path.as_deref(), limits.max_output_bytes) {
+                Outcome::OutputLimit
+            } else {
+                outcome
+            };
+            write_status(status_file.as_deref(), &outcome);
+            if let Some(scope) = &scope {
+                scope::stop(scope);
+            }
             // A group that is already empty and a recycled id is the one residual
             // window; it is accepted because there is no group state to prove emptiness.
             control.reaped.store(true, Ordering::SeqCst);
@@ -332,22 +537,161 @@ async fn supervise(job: Job) {
             }
             // Descendants that ignored the terminate signal are ended now.
             let _ = kill_process_group(pgid, Signal::KILL);
+            write_status(status_file.as_deref(), &reason);
+            if let Some(scope) = &scope {
+                scope::stop(scope);
+            }
             // A group that is already empty and a recycled id is the one residual
             // window; it is accepted because there is no group state to prove emptiness.
             control.reaped.store(true, Ordering::SeqCst);
             reason
         }
+        Finish::Gone => unreachable!("a spawned run cannot report Gone"),
     };
 
-    for reader in readers {
-        reader.abort();
-        let _ = reader.await;
-    }
+    finish_readers(readers, done).await;
     if let Some(idle) = idle_task {
         idle.abort();
         let _ = idle.await;
     }
     let _ = outcome_tx.send(outcome);
+}
+
+async fn watch_adopted(task: Adopted) {
+    let Adopted {
+        pid,
+        pgid,
+        status_file,
+        log_file,
+        offset,
+        limits,
+        control,
+        state,
+        out_tx,
+        trip_tx,
+        mut trip_rx,
+        outcome_tx,
+        log_offset,
+        scope,
+        done,
+    } = task;
+    if pid == 0 || pgid == 0 || !process_alive(pid) {
+        let _ = outcome_tx.send(Outcome::SpawnFailed(
+            "adopted harness has no live process".to_owned(),
+        ));
+        return;
+    }
+    let reader = tokio::spawn(pump_file(
+        log_file.clone(),
+        offset,
+        out_tx.clone(),
+        Arc::clone(&state),
+        trip_tx.clone(),
+        log_offset,
+        Arc::clone(&done),
+    ));
+    drop(out_tx);
+    let idle_task = limits
+        .idle_output_timeout
+        .map(|idle| tokio::spawn(watch_idle(idle, Arc::clone(&state), trip_tx.clone())));
+    let _trip_keepalive = trip_tx;
+
+    let wall = tokio::time::sleep(limits.wall_timeout);
+    tokio::pin!(wall);
+    let mut poll = tokio::time::interval(ADOPT_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    poll.tick().await;
+
+    let finish = loop {
+        tokio::select! {
+            biased;
+            () = &mut wall => break Finish::Reason(Outcome::WallTimeout),
+            () = control.stop.notified() => break Finish::Reason(Outcome::Stopped),
+            trip = trip_rx.recv() => break Finish::Reason(match trip {
+                Some(Trip::Idle) => Outcome::IdleTimeout,
+                Some(Trip::OutputLimit) => Outcome::OutputLimit,
+                None => Outcome::Stopped,
+            }),
+            _ = poll.tick() => {
+                if status_file.exists() || !process_alive(pid) {
+                    break Finish::Gone;
+                }
+            }
+        }
+    };
+
+    let outcome = match finish {
+        Finish::Status(_) => unreachable!("an adopted run has no child status"),
+        Finish::Gone => {
+            let outcome = read_status(&status_file).unwrap_or(Outcome::Exited(-1));
+            if file_over_limit(Some(&log_file), limits.max_output_bytes) {
+                Outcome::OutputLimit
+            } else {
+                outcome
+            }
+        }
+        Finish::Reason(reason) => {
+            if let Some(pid) = u32_to_pid(pgid) {
+                let _ = kill_process_group(pid, Signal::TERM);
+            }
+            if let Some(scope) = &scope {
+                scope::stop(scope);
+            }
+            wait_for_exit(pid, limits.grace).await;
+            if let Some(pid) = u32_to_pid(pgid) {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
+            reason
+        }
+    };
+    if let Some(pid) = u32_to_pid(pgid) {
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
+    if let Some(scope) = &scope {
+        scope::stop(scope);
+    }
+    control.reaped.store(true, Ordering::SeqCst);
+    finish_readers(vec![reader], done).await;
+    if let Some(idle) = idle_task {
+        idle.abort();
+        let _ = idle.await;
+    }
+    let _ = outcome_tx.send(outcome);
+}
+
+async fn wait_for_exit(pid: u32, grace: Duration) {
+    let wait = async {
+        while process_alive(pid) {
+            tokio::time::sleep(ADOPT_POLL).await;
+        }
+    };
+    let _ = tokio::time::timeout(grace, wait).await;
+}
+
+pub fn process_alive(pid: u32) -> bool {
+    pid != 0 && Path::new("/proc").join(pid.to_string()).exists()
+}
+
+/// Stops a harness recorded in stale state, without adopting it.
+pub fn stop_orphan(pgid: u32, scope: Option<ScopeInfo>) {
+    if let Some(scope) = &scope {
+        scope::stop(scope);
+    }
+    if let Some(pgid) = u32_to_pid(pgid) {
+        let _ = kill_process_group(pgid, Signal::KILL);
+    }
+}
+
+async fn finish_readers(readers: Vec<JoinHandle<()>>, done: Arc<AtomicBool>) {
+    done.store(true, Ordering::SeqCst);
+    for mut reader in readers {
+        if tokio::time::timeout(READER_DRAIN, &mut reader)
+            .await
+            .is_err()
+        {
+            reader.abort();
+        }
+    }
 }
 
 /// Reads one pipe, forwarding chunks, and trips the output limit when exceeded.
@@ -390,6 +734,58 @@ async fn pump<R>(
     }
 }
 
+/// Tails a file, forwarding chunks and tracking how far it has read.
+async fn pump_file(
+    path: PathBuf,
+    start: u64,
+    tx: mpsc::Sender<OutputChunk>,
+    state: Arc<OutputState>,
+    trip: mpsc::UnboundedSender<Trip>,
+    offset: Arc<AtomicU64>,
+    done: Arc<AtomicBool>,
+) {
+    let Ok(mut file) = AsyncFile::open(&path).await else {
+        return;
+    };
+    if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return;
+    }
+    let mut buffer = vec![0u8; MAX_CHUNK];
+    loop {
+        let read = match file.read(&mut buffer).await {
+            Ok(0) => {
+                if done.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(ADOPT_POLL).await;
+                continue;
+            }
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let at = offset.fetch_add(read as u64, Ordering::Relaxed) + read as u64;
+        if state.record(read) > state.limit {
+            let _ = trip.send(Trip::OutputLimit);
+            break;
+        }
+        if state.discarding.load(Ordering::Relaxed) {
+            continue;
+        }
+        let Some(bytes) = buffer.get(..read) else {
+            break;
+        };
+        let chunk = OutputChunk {
+            stream: Stream::Stdout,
+            bytes: bytes.to_vec(),
+        };
+        let _ = at;
+        if tx.send(chunk).await.is_err() {
+            state.discarding.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Trips the idle-output timeout when no output arrives for `idle`.
 async fn watch_idle(idle: Duration, state: Arc<OutputState>, trip: mpsc::UnboundedSender<Trip>) {
     loop {
@@ -401,6 +797,68 @@ async fn watch_idle(idle: Duration, state: Arc<OutputState>, trip: mpsc::Unbound
         }
         tokio::time::sleep(wait).await;
     }
+}
+
+fn status_path(log_file: &Path) -> PathBuf {
+    let mut path = log_file.to_path_buf();
+    path.set_extension("status");
+    path
+}
+
+/// The log file is authoritative for the output cap: a fast harness can fill it
+/// before the tailer reads the excess.
+fn file_over_limit(path: Option<&Path>, limit: u64) -> bool {
+    path.and_then(|path| std::fs::metadata(path).ok())
+        .is_some_and(|meta| meta.len() > limit)
+}
+
+fn write_status(path: Option<&Path>, outcome: &Outcome) {
+    let Some(path) = path else {
+        return;
+    };
+    let text = match outcome {
+        Outcome::Exited(code) => format!("exited {code}"),
+        Outcome::Signalled(signal) => format!("signalled {signal}"),
+        Outcome::WallTimeout => "wall-timeout".to_owned(),
+        Outcome::IdleTimeout => "idle-timeout".to_owned(),
+        Outcome::Stopped => "stopped".to_owned(),
+        Outcome::OutputLimit => "output-limit".to_owned(),
+        Outcome::SpawnFailed(message) => format!("spawn-failed {message}"),
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent);
+    }
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    let temp = path.with_extension(format!("status.tmp-{unique}"));
+    if std::fs::write(&temp, text.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&temp, path);
+    }
+}
+
+fn read_status(path: &Path) -> Option<Outcome> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    let outcome = if let Some(code) = text.strip_prefix("exited ") {
+        Outcome::Exited(code.parse().ok()?)
+    } else if let Some(signal) = text.strip_prefix("signalled ") {
+        Outcome::Signalled(signal.parse().ok()?)
+    } else if let Some(message) = text.strip_prefix("spawn-failed ") {
+        Outcome::SpawnFailed(message.to_owned())
+    } else {
+        match text {
+            "wall-timeout" => Outcome::WallTimeout,
+            "idle-timeout" => Outcome::IdleTimeout,
+            "stopped" => Outcome::Stopped,
+            "output-limit" => Outcome::OutputLimit,
+            _ => return None,
+        }
+    };
+    Some(outcome)
 }
 
 fn status_to_outcome(status: std::io::Result<ExitStatus>) -> Outcome {
