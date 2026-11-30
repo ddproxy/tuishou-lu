@@ -66,10 +66,16 @@ pub async fn role_guard(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    let viewer = bearer(&req)
-        .and_then(|token| state.auth.operator_for_token(token))
-        .and_then(|name| state.auth.profile(name))
-        .is_some_and(|profile| profile.role == OperatorRole::Viewer);
+    let viewer = {
+        let auth = state
+            .auth
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bearer(&req)
+            .and_then(|token| auth.operator_for_token(token))
+            .and_then(|name| auth.profile(name))
+            .is_some_and(|profile| profile.role == OperatorRole::Viewer)
+    };
     if !viewer {
         return next.run(req).await;
     }

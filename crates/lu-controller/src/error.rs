@@ -17,6 +17,7 @@ pub enum ErrorCode {
     TooLarge,
     RateLimited,
     LimitExceeded,
+    Unavailable,
     Internal,
 }
 
@@ -35,6 +36,7 @@ impl ErrorCode {
             Self::TooLarge => "too_large",
             Self::RateLimited => "rate_limited",
             Self::LimitExceeded => "limit_exceeded",
+            Self::Unavailable => "unavailable",
             Self::Internal => "internal",
         }
     }
@@ -53,6 +55,7 @@ impl ErrorCode {
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::LimitExceeded => StatusCode::TOO_MANY_REQUESTS,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -125,6 +128,9 @@ impl ApiError {
         let mut e = Self::new(ErrorCode::LimitExceeded, format!("limit exceeded: {limit}"));
         e.limit = Some(limit.to_owned());
         e
+    }
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unavailable, msg)
     }
     pub fn internal() -> Self {
         Self::new(ErrorCode::Internal, "internal error")

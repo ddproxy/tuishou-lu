@@ -50,7 +50,14 @@ pub async fn stats(
         None => None,
     };
 
-    let mut nodes: Vec<NodeName> = state.auth.agents.values().cloned().collect();
+    let mut nodes: Vec<NodeName> = state
+        .auth
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .agents
+        .values()
+        .cloned()
+        .collect();
     nodes.sort();
     let query = StatsQuery {
         by,

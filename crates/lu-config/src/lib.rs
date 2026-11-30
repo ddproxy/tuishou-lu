@@ -766,6 +766,9 @@ pub struct ControllerConfig {
     /// Separate from the login failure throttle; exceeding it returns 429 with Retry-After.
     #[serde(default = "default_read_per_minute")]
     pub read_per_minute: usize,
+    /// Maximum concurrent operator event stream subscribers.
+    #[serde(default = "default_events_subscribers")]
+    pub events_subscribers: usize,
 }
 
 /// Well above a polling UI's roughly 120 requests a minute per operator.
@@ -773,6 +776,12 @@ pub const DEFAULT_READ_PER_MINUTE: usize = 1200;
 
 fn default_read_per_minute() -> usize {
     DEFAULT_READ_PER_MINUTE
+}
+
+pub const DEFAULT_EVENTS_SUBSCRIBERS: usize = 128;
+
+fn default_events_subscribers() -> usize {
+    DEFAULT_EVENTS_SUBSCRIBERS
 }
 
 fn default_blocked_dependent_ttl() -> String {
@@ -2028,6 +2037,15 @@ impl ControllerConfig {
                 format!(
                     "read_per_minute must be 1 to 100000 (got {})",
                     self.read_per_minute
+                ),
+            );
+        }
+        if !(1..=1024).contains(&self.events_subscribers) {
+            return invalid(
+                "[controller]",
+                format!(
+                    "events_subscribers must be 1 to 1024 (got {})",
+                    self.events_subscribers
                 ),
             );
         }

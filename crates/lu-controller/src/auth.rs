@@ -5,6 +5,7 @@ use lu_proto::NodeName;
 use lu_serve::PeerAddr;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::{PoisonError, RwLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,30 @@ impl AuthConfig {
     /// an operator absent from the map has no permission.
     pub fn can_schedule(&self, name: &str) -> bool {
         self.operator_schedule.get(name).copied().unwrap_or(false)
+    }
+
+    /// Removes every token bound to `name` from the in-memory auth store. The change takes
+    /// effect on the next request; the on-disk config is not changed. Returns the number of
+    /// tokens removed.
+    pub fn revoke(&mut self, name: &str) -> usize {
+        let mut removed = 0;
+        self.agents.retain(|_, node| {
+            let keep = node.as_str() != name;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        self.operators.retain(|_, operator| {
+            let keep = operator != name;
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        self.profiles.remove(name);
+        self.operator_schedule.remove(name);
+        removed
     }
 }
 
@@ -147,7 +172,7 @@ pub fn presented_token(headers: &HeaderMap) -> Option<&str> {
 pub fn authenticate_operator(
     headers: &HeaderMap,
     peer: PeerAddr,
-    auth: &AuthConfig,
+    auth: &RwLock<AuthConfig>,
     throttle: &LoginThrottle,
 ) -> Result<String, ApiError> {
     let now = Instant::now();
@@ -161,13 +186,14 @@ pub fn authenticate_operator(
         }
     };
     let presented = sha256_hex(token);
+    let auth = auth.read().unwrap_or_else(PoisonError::into_inner);
     let mut found: Option<String> = None;
     for (hash, name) in &auth.operators {
         if constant_time_eq(presented.as_bytes(), hash.as_bytes()) && found.is_none() {
             found = Some(name.clone());
         }
     }
-    // An expired token is refused exactly like an unknown one.
+    // An expired or revoked token is refused exactly like an unknown one.
     let found = found.filter(|name| {
         auth.profile(name)
             .and_then(|p| p.expires_at)
@@ -176,6 +202,7 @@ pub fn authenticate_operator(
     match found {
         Some(name) => Ok(name),
         None => {
+            drop(auth);
             throttle.fail(peer.0.ip(), "operator", now);
             Err(ApiError::unauthorized())
         }
@@ -185,7 +212,7 @@ pub fn authenticate_operator(
 pub fn authenticate_agent(
     headers: &HeaderMap,
     peer: PeerAddr,
-    auth: &AuthConfig,
+    auth: &RwLock<AuthConfig>,
     throttle: &LoginThrottle,
 ) -> Result<NodeName, ApiError> {
     let now = Instant::now();
@@ -199,6 +226,7 @@ pub fn authenticate_agent(
         }
     };
     let presented = sha256_hex(token);
+    let auth = auth.read().unwrap_or_else(PoisonError::into_inner);
     let mut found: Option<NodeName> = None;
     for (hash, node) in &auth.agents {
         if constant_time_eq(presented.as_bytes(), hash.as_bytes()) && found.is_none() {
@@ -208,6 +236,7 @@ pub fn authenticate_agent(
     match found {
         Some(node) => Ok(node),
         None => {
+            drop(auth);
             throttle.fail(peer.0.ip(), "agent", now);
             Err(ApiError::unauthorized())
         }
@@ -221,17 +250,18 @@ mod tests {
     use axum::http::HeaderValue;
     use lu_auth::ThrottleSettings;
     use std::net::SocketAddr;
+    use std::sync::Arc;
     use std::time::Duration;
 
-    fn config() -> (AuthConfig, String) {
+    fn config() -> (RwLock<AuthConfig>, String) {
         // Built here so no credential-shaped text is stored in the source tree.
         let token = ['o', 'p', 'e', 'r'].iter().collect::<String>();
-        let auth = AuthConfig {
+        let auth = RwLock::new(AuthConfig {
             agents: HashMap::new(),
             operators: HashMap::from([(sha256_hex(&token), "ops".to_owned())]),
             profiles: HashMap::new(),
             operator_schedule: HashMap::new(),
-        };
+        });
         (auth, token)
     }
 
@@ -352,6 +382,39 @@ mod tests {
                 .unwrap_err()
                 .code,
             ErrorCode::RateLimited
+        );
+    }
+
+    #[test]
+    fn revoke_removes_matching_tokens_and_takes_effect() {
+        let token = "op-secret-token".to_owned();
+        let agent_token = "agent-secret-token".to_owned();
+        let mut cfg = AuthConfig {
+            agents: HashMap::from([(sha256_hex(&agent_token), NodeName::parse("node-a").unwrap())]),
+            operators: HashMap::from([(sha256_hex(&token), "ops".to_owned())]),
+            profiles: HashMap::from([(
+                "ops".to_owned(),
+                OperatorProfile {
+                    role: lu_config::OperatorRole::Operator,
+                    expires_at: None,
+                    restrict_fields: false,
+                },
+            )]),
+            operator_schedule: HashMap::from([("ops".to_owned(), true)]),
+        };
+        assert_eq!(cfg.revoke("missing"), 0);
+        assert_eq!(cfg.revoke("ops"), 1);
+        assert!(cfg.operators.is_empty());
+        assert!(!cfg.profiles.contains_key("ops"));
+        assert!(!cfg.operator_schedule.contains_key("ops"));
+
+        let auth = Arc::new(RwLock::new(cfg));
+        let throttle = throttle();
+        assert_eq!(
+            authenticate_operator(&headers(Some(&token)), peer(), &auth, &throttle)
+                .unwrap_err()
+                .code,
+            ErrorCode::Unauthorized
         );
     }
 }

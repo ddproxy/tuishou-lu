@@ -229,7 +229,14 @@ pub async fn metrics(
         _ => return with_version(ApiError::internal().into_response()),
     };
 
-    let configured_nodes: BTreeSet<NodeName> = state.auth.agents.values().cloned().collect();
+    let configured_nodes: BTreeSet<NodeName> = state
+        .auth
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .agents
+        .values()
+        .cloned()
+        .collect();
     let stats_query = StatsQuery {
         nodes: configured_nodes.iter().cloned().collect(),
         ..StatsQuery::default()

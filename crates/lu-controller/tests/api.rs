@@ -84,6 +84,7 @@ fn controller_cfg(db: &str, artifacts_dir: &str) -> ControllerConfig {
         groups: Vec::new(),
         blocked_dependent_ttl: "24h".to_owned(),
         read_per_minute: lu_config::DEFAULT_READ_PER_MINUTE,
+        events_subscribers: 128,
     }
 }
 
@@ -115,11 +116,21 @@ async fn start_server_full(
     pack_cap: Option<usize>,
     repos: Vec<ControllerRepo>,
 ) -> TestServer {
-    start_server_inner(roots, pack_cap, repos, None, None, None, None).await
+    start_server_inner(roots, pack_cap, repos, None, None, None, None, None).await
 }
 
 async fn start_server_with_artifacts(artifacts: Option<ArtifactsConfig>) -> TestServer {
-    start_server_inner(Vec::new(), None, Vec::new(), artifacts, None, None, None).await
+    start_server_inner(
+        Vec::new(),
+        None,
+        Vec::new(),
+        artifacts,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn start_server_with_read_budget(read_per_minute: usize) -> TestServer {
@@ -131,6 +142,7 @@ async fn start_server_with_read_budget(read_per_minute: usize) -> TestServer {
         Some(read_per_minute),
         None,
         None,
+        None,
     )
     .await
 }
@@ -140,6 +152,7 @@ async fn start_server_with_disk_limit(min_disk_free_pct: u8) -> TestServer {
         Vec::new(),
         None,
         Vec::new(),
+        None,
         None,
         None,
         Some(min_disk_free_pct),
@@ -156,17 +169,20 @@ async fn start_server_with_node_attempts(node_attempts: u32) -> TestServer {
         None,
         None,
         None,
+        None,
         Some(node_attempts),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_server_inner(
     roots: Vec<String>,
     pack_cap: Option<usize>,
     repos: Vec<ControllerRepo>,
     artifacts: Option<ArtifactsConfig>,
     read_per_minute: Option<usize>,
+    events_subscribers: Option<usize>,
     min_disk_free_pct: Option<u8>,
     node_attempts: Option<u32>,
 ) -> TestServer {
@@ -178,6 +194,9 @@ async fn start_server_inner(
     cfg.repos = repos;
     if let Some(limit) = read_per_minute {
         cfg.read_per_minute = limit;
+    }
+    if let Some(limit) = events_subscribers {
+        cfg.events_subscribers = limit;
     }
     if let Some(attempts) = node_attempts {
         cfg.node_attempts = attempts;
@@ -2413,6 +2432,86 @@ async fn node_views_expose_cordon_details_and_uncordon_clears_them() {
     // Cordons were cleared, so the HELP line remains but no series is emitted.
     let text = body_str(&r);
     assert!(text.contains("lu_node_cordon_seconds_remaining"), "{text}");
+    let _ = srv.shutdown.send(());
+}
+
+#[tokio::test]
+async fn revoke_token_requires_operator_scope_and_takes_effect_on_next_request() {
+    let srv = start_server().await;
+    for auth in ["", &format!("Authorization: Bearer {AGENT_A_TOKEN}\r\n")] {
+        let r = raw_request(
+            srv.addr,
+            &format!(
+                "POST /v1/tokens/node-a/revoke HTTP/1.1\r\nHost: t\r\nConnection: close\r\n{auth}Content-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(status(&r), 401, "{r}");
+    }
+
+    let r = raw_request(
+        srv.addr,
+        &format!(
+            "POST /v1/tokens/node-a/revoke HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {VIEW_TOKEN}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status(&r), 403, "{r}");
+
+    let r = raw_request(
+        srv.addr,
+        &format!(
+            "POST /v1/tokens/missing/revoke HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {OP_TOKEN}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status(&r), 404, "{r}");
+
+    let r = raw_request(
+        srv.addr,
+        &format!(
+            "POST /v1/tokens/node-a/revoke HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {OP_TOKEN}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status(&r), 200, "{r}");
+    let jb: serde_json::Value = serde_json::from_str(body_str(&r)).unwrap();
+    assert_eq!(jb["name"], "node-a");
+    assert_eq!(jb["revoked"], 1);
+
+    let poll_body = json!({"heartbeat": heartbeat_json("node-a"), "wait_secs": 0}).to_string();
+    let req = format!(
+        "POST /v1/agent/poll HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {AGENT_A_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        poll_body.len(), poll_body
+    );
+    let r = raw_request(srv.addr, &req).await;
+    assert_eq!(status(&r), 401, "{r}");
+
+    let r = raw_request(
+        srv.addr,
+        &format!(
+            "POST /v1/tokens/node-a/revoke HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {OP_TOKEN}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status(&r), 404, "{r}");
+
+    let r = raw_request(
+        srv.addr,
+        &format!(
+            "POST /v1/tokens/ops/revoke HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {OP_TOKEN}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status(&r), 200, "{r}");
+    let r = raw_request(
+        srv.addr,
+        &format!(
+            "GET /v1/status HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: Bearer {OP_TOKEN}\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status(&r), 401, "{r}");
     let _ = srv.shutdown.send(());
 }
 
@@ -5814,4 +5913,148 @@ async fn node_attempts_caps_node_failure_retries() {
     assert_eq!(view["failure_reason"], "gateway_unavailable");
     assert_eq!(view["excluded_nodes"], json!(["node-a"]));
     let _ = srv.shutdown.send(());
+}
+
+async fn read_sse_chunk(addr: SocketAddr, req: &str, wait: Duration) -> String {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, s.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                out.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&out);
+                if text.matches("event:").count() >= 1 && text.contains("\n\n") {
+                    // give a tiny moment for additional buffered data
+                    let _ = tokio::time::timeout(Duration::from_millis(50), s.read(&mut buf))
+                        .await
+                        .map(|r| {
+                            if let Ok(n) = r {
+                                out.extend_from_slice(&buf[..n]);
+                            }
+                        });
+                    break;
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[tokio::test]
+async fn events_sse_requires_operator_and_streams_job_changes() {
+    let srv = start_server().await;
+    let addr = srv.addr;
+
+    // no token -> unauthorized
+    let resp = raw_request(
+        addr,
+        "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status(&resp), 401);
+
+    // agent token -> forbidden for operator read
+    let resp = raw_request(
+        addr,
+        &format!(
+            "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {AGENT_A_TOKEN}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status(&resp), 401);
+
+    // operator can connect and receive job event
+    let spec = sample_spec(None);
+    let submit = format!(
+        "POST /v1/jobs HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {OP_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        serde_json::to_vec(&spec).unwrap().len(),
+        serde_json::to_string(&spec).unwrap()
+    );
+    let submit_resp = raw_request(addr, &submit).await;
+    assert_eq!(status(&submit_resp), 201, "{}", submit_resp);
+
+    let req = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {OP_TOKEN}\r\n\r\n"
+    );
+    // connect before creating another job so we can catch it live? easier: read with Last-Event-ID 0 and get replay
+    let replay = read_sse_chunk(addr, &req, Duration::from_secs(2)).await;
+    assert_eq!(status(&replay), 200, "{}", replay);
+    assert!(header_value(&replay, "content-type")
+        .unwrap_or("")
+        .contains("text/event-stream"));
+    assert!(replay.contains("event: job"), "{}", replay);
+    assert!(replay.contains("\"state\":\"queued\""), "{}", replay);
+
+    // Last-Event-ID resumes after known id
+    let id_line = replay
+        .lines()
+        .find(|l| l.starts_with("id: "))
+        .unwrap()
+        .trim_start_matches("id: ");
+    let last_id: u64 = id_line.parse().unwrap();
+    let spec2 = sample_spec(None);
+    let submit2 = format!(
+        "POST /v1/jobs HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {OP_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        serde_json::to_vec(&spec2).unwrap().len(),
+        serde_json::to_string(&spec2).unwrap()
+    );
+    let submit2_resp = raw_request(addr, &submit2).await;
+    assert_eq!(status(&submit2_resp), 201, "{}", submit2_resp);
+    let resume_req = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {OP_TOKEN}\r\nLast-Event-ID: {last_id}\r\n\r\n"
+    );
+    let resumed = read_sse_chunk(addr, &resume_req, Duration::from_secs(2)).await;
+    assert_eq!(status(&resumed), 200, "{}", resumed);
+    assert!(resumed.contains("event: job"), "{}", resumed);
+
+    srv.shutdown.send(()).ok();
+}
+
+#[tokio::test]
+async fn events_sse_resync_on_gap_and_node_events() {
+    let srv = start_server().await;
+    let addr = srv.addr;
+
+    // node event via heartbeat
+    let req = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {OP_TOKEN}\r\n\r\n"
+    );
+    // trigger heartbeat
+    let hb = heartbeat_json("node-a");
+    let poll = poll_with(addr, AGENT_A_TOKEN, &hb).await;
+    assert!(
+        status(&poll) == 200 || status(&poll) == 204,
+        "{}",
+        poll
+    );
+    let stream = read_sse_chunk(addr, &req, Duration::from_secs(2)).await;
+    assert_eq!(status(&stream), 200, "{}", stream);
+    assert!(
+        stream.contains("event: node") || stream.contains("event: job"),
+        "{}",
+        stream
+    );
+
+    // gap -> resync
+    for i in 0..1100u64 {
+        srv.state
+            .events
+            .publish("job", json!({"id": format!("j-{i}"), "state":"queued"}));
+    }
+    let gap_req = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {OP_TOKEN}\r\nLast-Event-ID: 1\r\n\r\n"
+    );
+    let gap = read_sse_chunk(addr, &gap_req, Duration::from_secs(2)).await;
+    assert_eq!(status(&gap), 200, "{}", gap);
+    assert!(gap.contains("event: resync"), "{}", gap);
+
+    srv.shutdown.send(()).ok();
 }

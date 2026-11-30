@@ -96,6 +96,8 @@ enum Command {
     Undrain(operator::NodeTargetArgs),
     /// Clear provider cordons on a node, or just one provider's cordon.
     Uncordon(operator::UncordonArgs),
+    /// Revoke an agent or operator token by name. Takes effect on the next request.
+    RevokeToken(operator::RevokeTokenArgs),
 }
 
 #[tokio::main]
@@ -146,6 +148,7 @@ async fn main() -> ExitCode {
         Command::Drain(args) => operator::drain(args, &cli.config, json).await,
         Command::Undrain(args) => operator::undrain(args, &cli.config, json).await,
         Command::Uncordon(args) => operator::uncordon(args, &cli.config, json).await,
+        Command::RevokeToken(args) => operator::revoke_token(args, &cli.config, json).await,
     }
 }
 

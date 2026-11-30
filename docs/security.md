@@ -367,7 +367,7 @@ provide the boundaries below.
 | Provider keys live on the node | The controller stores provider and model names, not keys. Profile `secret_env` values are harness-side values, not a controller credential channel. | A node, its harness or its logs can expose keys; the controller cannot audit or revoke them. | Keep provider credentials on dedicated nodes and out of task text. |
 | No per-job isolation | One agent runs one job at a time in a process group with run, idle and output limits; `workspace_group` is group sharing, not a separate user or filesystem. | Jobs on a node share the agent account, environment and files. | Use a profile `wrapper` that starts a separate runner when jobs must not share a trust domain; see [Configuration](config.md#harness-profiles). |
 | Cordons are dispatch hints | A provider cordon blocks one `(node, provider)` pair; a job with no provider is not blocked. | A cordon is not access control or proof that a provider is safe. | Use labels and taints for placement and read `lu nodes --json`; see [Dispatch](dispatch.md#cordons). |
-| No general live reload | Config, token hashes, TLS material and the agent token are read at start; profile `secret_env` files are read at each job start; `SIGHUP` is not handled. Only `POST /v1/schedule/reload` swaps in a schedule. | Other file changes, including a profile change or a mid-job agent change, take effect after a restart. | Restart the affected process; see [Time-aware scheduling](scheduling.md#inspecting-scheduling). |
+| No general live reload | Config, TLS material and the agent token are read at start; profile `secret_env` files are read at each job start; `SIGHUP` is not handled. Only `POST /v1/schedule/reload` swaps in a schedule, and token revocation takes effect on the next request. | Other file changes, including adding or replacing tokens, a profile change or a mid-job agent change, take effect after a restart. | Restart the affected process; use `lu revoke-token` for immediate revocation; see [Time-aware scheduling](scheduling.md#inspecting-scheduling). |
 | Runtime group caps are memory-only | `PUT /v1/groups/{name}/limit` changes the active controller-process cap; `[[controller.groups]]` is durable. | A runtime cap returns to its configured value, or disappears, on restart. | Put a required cap in config as well; see [Dispatch](dispatch.md#priority-and-groups). |
 
 Fail-open cases leave a job waiting rather than failing: an unmatched label, an untolerated taint or
@@ -389,7 +389,7 @@ that file. Without the table no file is opened and no audit work is performed; s
 - `event` is one of `submitted`, `leased`, `started`, `finished`, `failed`, `retried`, `cancelled`,
   `node_excluded`, `cordon_set`, `cordon_cleared`, `drain`, `agent_self`, `collect_applied`,
   `scope_action`, `intake`, `draft_approved`, `draft_rejected`, `draft_expired`, `publish`,
-  `job_edited`, `group_limit`, `workspace_clean`, `repo_sync`, `mutation_dry_run`,
+  `job_edited`, `group_limit`, `token_revoked`, `workspace_clean`, `repo_sync`, `mutation_dry_run`,
   `mutation_replay` and `mutation_precondition_failed`. Operator mutations record the operator and
   role; the `mutation_*` events also carry `data.principal`, `data.role`, `data.operation` and
   `data.outcome`.

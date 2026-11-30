@@ -21,6 +21,8 @@ versioning.
 - `/metrics` exports per-node load, memory and stuck-job gauges with a `node` label.
 - Monitoring page adds stuck-job and low-disk alert examples.
 - `lu show` reports `diff_files` for failed jobs with a stored partial diff; in-place retries do not keep results.
+- `lu revoke-token` and `POST /v1/tokens/{name}/revoke` revoke a token by name; takes effect on the next request.
+- `GET /v1/events` streams job and node state changes over SSE with `Last-Event-ID` resume.
 
 ### Changed
 

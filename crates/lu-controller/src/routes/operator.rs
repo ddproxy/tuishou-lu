@@ -474,7 +474,7 @@ pub fn cordon_views(cordons: &[Cordon], at: Now) -> Vec<CordonView> {
         .collect()
 }
 
-fn node_view(
+pub(crate) fn node_view(
     n: &NodeRecord,
     stats: Option<&lu_proto::NodeStats>,
     cordons: Vec<CordonView>,
@@ -549,7 +549,13 @@ fn restricted_field(spec: &JobSpec) -> Option<&'static str> {
 
 /// The role an operator's token carries, as a fixed audit code.
 fn role_name(state: &AppState, operator: &str) -> &'static str {
-    match state.auth.profile(operator).map(|p| p.role) {
+    match state
+        .auth
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .profile(operator)
+        .map(|p| p.role)
+    {
         Some(lu_config::OperatorRole::Viewer) => "viewer",
         Some(lu_config::OperatorRole::Admin) => "admin",
         _ => "operator",
@@ -594,7 +600,12 @@ pub async fn create_job(
         Ok(s) => s,
         Err(e) => return with_version(ApiError::unprocessable(e.to_string()).into_response()),
     };
-    if state.auth.restricts_fields(&operator) {
+    if state
+        .auth
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .restricts_fields(&operator)
+    {
         if let Some(field) = restricted_field(&spec) {
             return with_version(
                 ApiError::forbidden(format!("this token may not set {field}")).into_response(),
@@ -738,6 +749,7 @@ pub async fn create_job(
                 Data::new().text(Field::Mode, collect_mode),
             );
         }
+        state.publish_job(&rec);
         state.waiters.notify_work();
         with_version(json_ok(status, &body))
     } else {
@@ -801,6 +813,50 @@ pub async fn set_group_limit(
     with_version(json_value_ok(
         StatusCode::OK,
         json!({ "group": group, "max_running": body.max_running }),
+    ))
+}
+
+pub async fn revoke_token(
+    State(state): State<Arc<AppState>>,
+    peer: axum::Extension<PeerAddr>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    req: axum::extract::Request,
+) -> Response {
+    let operator = match authenticate_operator(&headers, peer.0, &state.auth, &state.throttle) {
+        Ok(operator) => operator,
+        Err(_) => return with_version(ApiError::unauthorized().into_response()),
+    };
+    if let Err(error) = star_if_match(&state, &headers, "revoke_token", &operator) {
+        return with_version(error.into_response());
+    }
+    let bytes = match read_raw_limited(req, MAX_JSON_BODY).await {
+        Ok(bytes) => bytes,
+        Err(error) => return with_version(error.into_response()),
+    };
+    if !bytes.iter().all(u8::is_ascii_whitespace) {
+        return with_version(ApiError::bad_request("expected an empty body").into_response());
+    }
+    let revoked = state
+        .auth
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .revoke(&name);
+    if revoked == 0 {
+        return with_version(ApiError::not_found("not found").into_response());
+    }
+    state.record_audit(
+        Event::TokenRevoked,
+        None,
+        None,
+        &operator,
+        outcome_data(&state, &operator, "revoke_token", "applied")
+            .text(Field::Target, &name)
+            .unsigned(Field::Count, revoked as u64),
+    );
+    with_version(json_value_ok(
+        StatusCode::OK,
+        json!({ "name": name, "revoked": revoked }),
     ))
 }
 
@@ -1097,7 +1153,12 @@ pub async fn retry_job(
     if let Err(error) = spec.validate() {
         return with_version(ApiError::unprocessable(error.to_string()).into_response());
     }
-    if state.auth.restricts_fields(&operator) {
+    if state
+        .auth
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .restricts_fields(&operator)
+    {
         if let Some(field) = restricted_field(&spec) {
             return with_version(
                 ApiError::forbidden(format!("this token may not set {field}")).into_response(),
@@ -1201,6 +1262,7 @@ pub async fn retry_job(
             .unsigned(Field::Count, requeued.len() as u64)
             .text(Field::Source, if chain { "chain" } else { "job" }),
     );
+    state.publish_job(&rec);
     state.waiters.notify_job(rec.id.as_ref());
     for id in &requeued {
         state.record_audit(
@@ -1210,6 +1272,16 @@ pub async fn retry_job(
             &operator,
             Data::new().text(Field::Source, "dependent"),
         );
+        if let Ok(dep) = tokio::task::spawn_blocking({
+            let store = Arc::clone(&state.store);
+            let id = id.clone();
+            move || store.get_job(&id)
+        })
+        .await
+        .unwrap_or_else(|_| Err(lu_store::StoreError::Internal("join failed".to_owned())))
+        {
+            state.publish_job(&dep);
+        }
         state.waiters.notify_job(id.as_ref());
     }
     state.waiters.notify_work();
@@ -1351,6 +1423,15 @@ pub async fn cancel_job(
                 Data::new().text(Field::Source, "dependent")
             },
         );
+        if let Ok(Ok(rec)) = tokio::task::spawn_blocking({
+            let store = Arc::clone(&state.store);
+            let id = changed_id.clone();
+            move || store.get_job(&id)
+        })
+        .await
+        {
+            state.publish_job(&rec);
+        }
         state.waiters.notify_job(changed_id.as_ref());
     }
     state.waiters.notify_work();
@@ -1424,6 +1505,7 @@ pub async fn edit_job(
                 outcome_data(&state, &operator, "edit", "applied")
                     .text(Field::Source, role_name(&state, &operator)),
             );
+            state.publish_job(&rec);
             state.waiters.notify_work();
             match job_view_for(&state, &rec).await {
                 Ok(view) => with_version(json_ok(StatusCode::OK, &view)),
@@ -2109,6 +2191,7 @@ pub async fn set_drain(
         Err(_) => return with_version(ApiError::not_found("not found").into_response()),
     };
     let audit_node = node.as_str().to_owned();
+    let node_name = node.clone();
     let res = tokio::task::spawn_blocking({
         let store = Arc::clone(&state.store);
         move || store.set_draining(&node, draining)
@@ -2129,6 +2212,7 @@ pub async fn set_drain(
                 )
                 .bool(Field::State, draining),
             );
+            state.publish_node_by_name(&node_name).await;
             state.waiters.notify_work();
             with_version(
                 (
@@ -2204,6 +2288,7 @@ pub async fn uncordon_node(
         Err(_) => return with_version(ApiError::internal().into_response()),
     }
     let audit_node = node.as_str().to_owned();
+    let node_name = node.clone();
     let res = tokio::task::spawn_blocking({
         let store = Arc::clone(&state.store);
         move || store.uncordon(&node, provider.as_deref())
@@ -2220,6 +2305,9 @@ pub async fn uncordon_node(
                     outcome_data(&state, &operator, "uncordon", "applied")
                         .text(Field::Provider, provider),
                 );
+            }
+            if !removed.is_empty() {
+                state.publish_node_by_name(&node_name).await;
             }
             state.waiters.notify_work();
             with_version(json_ok(StatusCode::OK, &json!({ "removed": removed })))
