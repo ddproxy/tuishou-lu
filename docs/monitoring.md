@@ -66,6 +66,10 @@ If Prometheus supports only inline `credentials`, protect that file with the sam
 | `lu_node_labels_info{node,label}` | gauge | `1` per label in the node's latest heartbeat. |
 | `lu_node_disk_free_percent{node}` | gauge | Free space percentage on the node's work filesystem, when its latest heartbeat reported disk totals. |
 | `lu_node_harness_ok{node}` | gauge | `1` when the latest heartbeat reports a healthy harness or omits `harness_ok` (older agents); `0` when it reports `harness_ok: false`. |
+| `lu_node_load1{node}` | gauge | One-minute load from the node's latest heartbeat; `0` without host stats. |
+| `lu_node_mem_available_kb{node}` | gauge | Available memory in KiB from the node's latest heartbeat; `0` without host stats. |
+| `lu_node_mem_total_kb{node}` | gauge | Total memory in KiB from the node's latest heartbeat; `0` without host stats. |
+| `lu_node_stuck{node}` | gauge | Running jobs the node's latest heartbeat marks stuck; `0` without stats. |
 | `lu_node_disk_free_pct{node}` | gauge | Free work-filesystem percentage from the heartbeat's `disk_free_pct`. Older agents without the field report `100`. |
 | `lu_node_providers{node,provider,state}` | gauge | `1` per reported provider; `state` is `ok`, `cooling`, `disabled` or `unknown`. |
 | `lu_audit_write_errors_total` | counter | Audit record enqueue or write failures since this controller process started. Always present, `0` when auditing is off. A non-zero value means one or more events were not recorded; the job still completed. |
@@ -102,7 +106,7 @@ the TTL expires.
 `lu top` shows the same waiting-dependent count; see
 [dependencies.md](dependencies.md#waiting-and-promotion).
 
-Node label, provider, disk and last-seen series come from the controller store's persisted latest heartbeat and survive a restart; `lu_node_last_seen_seconds` keeps growing until a new heartbeat arrives. Workspace and housekeeping series come from the same heartbeat but are kept only in controller memory, so they return to zero on a controller restart and their cumulative agent counters restart with the agent. `lu_nodes_online` uses a monotonic timestamp reset at boot, so it becomes `0` on restart until agents report again. Provider and label series appear only for nodes that report them. Cordon series come from the store; boot clears cordons, so they reappear only when a new failure or provider health reading sets one. Group series appear for named `[[controller.groups]]` entries and for groups given a runtime cap through `PUT /v1/groups/{name}/limit`. A job in an uncapped group has no group series. Runtime caps return to configured values on restart.
+Node label, provider, disk and last-seen series come from the controller store's persisted latest heartbeat and survive a restart; `lu_node_last_seen_seconds` keeps growing until a new heartbeat arrives. Workspace, housekeeping, load, memory and stuck series are kept only in controller memory, so they return to zero on a controller restart and their cumulative agent counters restart with the agent. Load, memory, disk-free and stuck series use only the `node` label. `lu_nodes_online` uses a monotonic timestamp reset at boot, so it becomes `0` on restart until agents report again. Provider and label series appear only for nodes that report them. Cordon series come from the store; boot clears cordons, so they reappear only when a new failure or provider health reading sets one. Group series appear for named `[[controller.groups]]` entries and for groups given a runtime cap through `PUT /v1/groups/{name}/limit`. A job in an uncapped group has no group series. Runtime caps return to configured values on restart.
 
 The metrics expose raw heartbeat signals; there is no threshold series. `lu nodes` and `lu top` read the controller's `[schedule] min_disk_free_pct` from the additive `min_disk_free_pct` field of each `NodeView`. They show `harness down` when `harness_ok` is false, `disk free N%` only when it is below the threshold, and a warning tone in `lu top` when it is below twice the threshold. An older controller that omits the threshold leaves disk out of `HEALTH`; the raw percentage stays in `disk_free_pct` and the `DISK_FREE` column.
 
@@ -221,6 +225,12 @@ groups:
       - alert: LuNodeMissingHeartbeat
         expr: lu_node_last_seen_seconds > 180
         for: 2m
+      - alert: LuNodeStuckJobs
+        expr: lu_node_stuck > 0
+        for: 10m
+      - alert: LuNodeLowDisk
+        expr: lu_node_disk_free_pct < 10
+        for: 5m
       - alert: LuRepoMirrorStale
         expr: lu_repo_last_sync_seconds > 86400
         for: 15m

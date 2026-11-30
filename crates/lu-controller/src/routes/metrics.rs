@@ -31,17 +31,31 @@ fn escape_label(v: &str) -> String {
     out
 }
 
+/// Render the label part of a sample line.
+fn labels_text(labels: &[(&str, &str)]) -> String {
+    labels
+        .iter()
+        .map(|(k, v)| format!("{k}=\"{v}\""))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Format a gauge line: `name{labels} value`
 fn gauge(name: &str, labels: &[(&str, &str)], value: u64) -> String {
     if labels.is_empty() {
         format!("{name} {value}")
     } else {
-        let label_str = labels
-            .iter()
-            .map(|(k, v)| format!("{k}=\"{v}\""))
-            .collect::<Vec<_>>()
-            .join(",");
-        format!("{name}{{{label_str}}} {value}")
+        format!("{name}{{{}}} {value}", labels_text(labels))
+    }
+}
+
+/// Format a floating-point gauge line; non-finite readings are zero.
+fn gauge_float(name: &str, labels: &[(&str, &str)], value: f64) -> String {
+    let value = if value.is_finite() { value } else { 0.0 };
+    if labels.is_empty() {
+        format!("{name} {value}")
+    } else {
+        format!("{name}{{{}}} {value}", labels_text(labels))
     }
 }
 
@@ -416,6 +430,60 @@ pub async fn metrics(
                 counter(name, &[("node", &label)], number)
             } else {
                 gauge(name, &[("node", &label)], number)
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+
+    // Host and job readings from the same node stats snapshot; every series has one `node` label.
+    for (name, help, pick) in [
+        (
+            "lu_node_load1",
+            "One-minute load from the node's latest heartbeat",
+            0,
+        ),
+        (
+            "lu_node_mem_available_kb",
+            "Available memory on a node from its latest heartbeat",
+            1,
+        ),
+        (
+            "lu_node_mem_total_kb",
+            "Total memory on a node from its latest heartbeat",
+            2,
+        ),
+        (
+            "lu_node_stuck",
+            "Running jobs the node's latest heartbeat reports as stuck",
+            3,
+        ),
+    ] {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+        for (node, stats) in &node_stats {
+            let label = escape_label(node);
+            let labels = [("node", label.as_str())];
+            let line = match pick {
+                0 => gauge_float(
+                    name,
+                    &labels,
+                    stats.host.as_ref().map_or(0.0, |host| host.load1),
+                ),
+                1 => gauge(
+                    name,
+                    &labels,
+                    stats.host.as_ref().map_or(0, |host| host.mem_available_kb),
+                ),
+                2 => gauge(
+                    name,
+                    &labels,
+                    stats.host.as_ref().map_or(0, |host| host.mem_total_kb),
+                ),
+                _ => gauge(
+                    name,
+                    &labels,
+                    u64::try_from(stats.jobs.iter().filter(|job| job.stuck).count()).unwrap_or(0),
+                ),
             };
             out.push_str(&line);
             out.push('\n');
