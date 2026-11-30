@@ -20,6 +20,17 @@ versioning.
 - Breaking: removed `[agent] opencode_server`; set `[agent.harness_profiles.opencode].server`.
 - Breaking: removed `[agent] opencode_password_file` and its password injection; use profile `secret_env`.
 - Breaking: removed `[agent] harness_wrapper`; use `[agent.harness_profiles.<name>].wrapper`.
+- Login throttling stays keyed to the socket peer; forwarded headers are ignored.
+
+### Security
+
+- Breaking: the job socket requires a per-lease capability on every frame; `ting mcp` reads it from `LU_JOB_SCOPE_CAPABILITY`.
+
+### Fixed
+
+- Breaking: a signed pull request without an identifiable head repository is refused as a fork.
+- Breaking: workspace deletion refuses symlinked parent components instead of following them.
+- Scoped children no longer inherit an approved parent's `draft` flag.
 
 ## [0.8.0]
 

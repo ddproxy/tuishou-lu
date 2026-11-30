@@ -2405,6 +2405,25 @@ async fn a_spawning_job_is_refused_when_the_harness_shares_the_agent_uid() {
 }
 
 #[tokio::test]
+async fn a_spawning_harness_receives_the_socket_capability_name() {
+    let f = fixture();
+    let job_id = JobId::new();
+    let mut spec = test_spec(&f.repo_dir.to_string_lossy());
+    spec.allow_spawn = true;
+    let controller = assigned_controller(&job_id, spec);
+    let agent = fast_agent(
+        &f.work_dir,
+        controller.clone(),
+        sh("env | grep -o LU_JOB_SCOPE_CAPABILITY"),
+    );
+    let calls = run_job(&controller, agent, has_complete).await;
+    assert!(
+        log_text(&calls).contains("LU_JOB_SCOPE_CAPABILITY"),
+        "harness did not receive the capability environment name"
+    );
+}
+
+#[tokio::test]
 async fn job_missing_repository_completes_execution_failure() {
     let f = fixture();
     let job_id = JobId::new();
