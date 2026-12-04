@@ -10,7 +10,7 @@ Operator clients send an operator token from `LU_TOKEN_FILE` or an operator file
 
 | Route | Meaning |
 |---|---|
-| `POST /v1/jobs` body `JobSpec` | Create a job. `201` with a `JobView` and a `warnings` array. `spec.after` holds at most 16 job ids; an unknown, failed, cancelled or duplicate dependency or any other invalid spec is `422 unprocessable` and names the fault. A failed or cancelled dependency is accepted only when `spec.include_failed` is true. `spec.collect` selects dependency-input collection (`none`, `files`, `apply`, `both`; default `apply`); file collection with known stored diffs over 64 MiB is rejected. `spec.on_conflict` selects `fail`, `markers` or `skip` for input patches that do not apply. `spec.stack_union_paths` and `spec.stack_base_paths` may only narrow the agent's `[stack]` policy lists; a path outside that configuration is refused. `spec.requires` holds at most 8 labels; an unknown label is accepted with a warning in the reply. A repeated `idempotency_key` with the same spec returns the existing job with `200`; the same key with a different spec is `409 conflict`. |
+| `POST /v1/jobs` body `JobSpec` | Create a job. `201` with a `JobView` and a `warnings` array. `spec.after` holds at most 16 job ids; an unknown, failed, cancelled or duplicate dependency or any other invalid spec is `422 unprocessable` and names the fault. A failed or cancelled dependency is accepted only when `spec.include_failed` is true. `spec.collect` selects dependency-input collection (`none`, `files`, `apply`, `both`; default `apply`); file collection with known stored diffs over 64 MiB is rejected. `spec.on_conflict` selects `fail`, `markers` or `skip` for input patches that do not apply. `spec.stack_union_paths` and `spec.stack_base_paths` may only narrow the agent's `[stack]` policy lists; a path outside that configuration is refused. `spec.requires` holds at most 8 labels; an unknown label is accepted with a warning in the reply. A repeated `idempotency_key` with the same spec returns the existing job with `200`; the same key with a different spec is `409 conflict`. A configured `source.repo` that cannot be mirrored is `503 repo_sync_failed` with the same stable `kind` and short message as repository sync; an unknown ref stays `422 unprocessable`, and a genuine controller fault stays `500 internal`. |
 | `GET /v1/jobs?view=&state=&node=&repo=&origin=&updated_since=&limit=&after=` | List jobs, newest first. `limit` defaults to 200 and is capped at 200; an unparseable `limit` is `400 bad_request`. `after` is a `JobId` cursor; an invalid value is `400 bad_request`. Returns `{"jobs":[JobView],"next":"<id>|null"}`. The filters and `view` are described under [Reads](#reads-validators-summaries-filters-and-budget). |
 | `GET /v1/jobs?key=<key>` | Look up an idempotency key. Returns the same envelope with zero or one job and `next: null`; other filters are ignored. An empty, over-long or malformed key is `400 bad_request`. |
 | `GET /v1/jobs/{id}` | Return a `JobView` with an `ETag`; see [Reads](#reads-validators-summaries-filters-and-budget). An unknown id is `404 not_found`. |
@@ -182,8 +182,11 @@ warning, and the wall-clock timeout still ends the job.
 | `ref` | string | yes | Branch, tag, commit, or `refs/pull/<n>/head` / `refs/pull/<n>/merge`. |
 | `base` | string | no | Optional 40-hex commit id used as the base tree instead of the ref's tip. |
 
-An unknown `source.ref` for a configured repository is `422 unprocessable` and names the ref. A
-job for an unlisted repository has no pinned base unless one is supplied by the client; a dependent
+An unknown `source.ref` for a configured repository is `422 unprocessable` and names the ref. If
+the configured mirror cannot be fetched, submission returns `503 repo_sync_failed` with a stable
+`kind` (`git_unavailable`, `credential`, `remote` or `filesystem`) and a short message that never
+includes credential material, URLs with userinfo or raw git output. A job for an unlisted
+repository has no pinned base unless one is supplied by the client; a dependent
 without `base` instead inherits the `staged_commit` of its dependencies (see
 [One base per chain](dependencies.md#one-base-per-chain)). With
 `context`, the agent writes a `.lu/inputs/context.md` file under an **UNTRUSTED EXTERNAL TEXT**

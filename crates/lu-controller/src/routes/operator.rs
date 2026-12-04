@@ -83,6 +83,16 @@ pub(crate) fn query_u64(
 /// HTTP request keys expire after a day. The table is pruned on each claim for that key.
 const REQUEST_KEY_TTL_SECS: u64 = 24 * 60 * 60;
 
+/// One mapping for mirror failures: caller mistakes stay `422`, environment and remote faults
+/// become the typed sync error, and controller-side faults stay an opaque `500`.
+fn mirror_failure(error: crate::mirror::MirrorError) -> ApiError {
+    match error.kind() {
+        crate::mirror::MirrorErrorKind::UnknownRef => ApiError::unprocessable(error.to_string()),
+        crate::mirror::MirrorErrorKind::Internal => ApiError::internal(),
+        kind => ApiError::repo_sync_failed(kind.as_str(), error.public_message()),
+    }
+}
+
 /// A write's observation of a job body, used to make `If-Match` conditional inside the store
 /// transaction. The ETag comes from the same body a GET would return.
 #[derive(Debug, Clone, Copy)]
@@ -637,12 +647,11 @@ pub async fn create_job(
                 spec.base_commit = Some(commit.clone());
                 spec.source.base = Some(commit);
             }
-            Ok(Err(e)) if e.is_unknown_ref() => {
-                return with_version(ApiError::unprocessable(e.to_string()).into_response())
-            }
-            Ok(Err(e)) => {
-                tracing::error!(repo = %spec.repo, error = %e, "could not mirror repository");
-                return with_version(ApiError::internal().into_response());
+            Ok(Err(error)) => {
+                if !error.is_unknown_ref() {
+                    tracing::error!(repo = %spec.repo, error = %error, "could not mirror repository");
+                }
+                return with_version(mirror_failure(error).into_response());
             }
             Err(_) => return with_version(ApiError::internal().into_response()),
         }
@@ -2161,11 +2170,7 @@ pub async fn sync_repo(
         }
         Ok(Err(e)) => {
             tracing::error!(repo = %log_name, error = %e, "repository sync failed");
-            let response = match e.kind() {
-                crate::mirror::MirrorErrorKind::Internal => ApiError::internal(),
-                kind => ApiError::repo_sync_failed(kind.as_str(), e.public_message()),
-            };
-            with_version(response.into_response())
+            with_version(mirror_failure(e).into_response())
         }
         Err(_) => with_version(ApiError::internal().into_response()),
     }

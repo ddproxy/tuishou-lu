@@ -50,6 +50,7 @@ versioning.
 - The harness log stays owned by the agent when `harness_uid` is set.
 - The event subscriber cap holds for the life of a stream, and a revoked token's stream ends.
 - Scheduled mirror refresh no longer delays controller maintenance.
+- Job submission reports mirror failures as `503 repo_sync_failed`.
 - Retrying a job with another job's idempotency key is refused.
 - Event ids are published in order, and a new subscriber receives each event once.
 - An agent adopts or signals a recorded harness only when its process identity matches.
