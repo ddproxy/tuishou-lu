@@ -1,6 +1,7 @@
 //! Log streaming. The output reader never waits on the controller: chunks go through a bounded
 //! queue and a separate uploader owns retries, offsets, and stale-epoch detection.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -110,6 +111,21 @@ fn unfinished(bytes: &[u8]) -> usize {
     0
 }
 
+/// Queues pieces for upload, joining small ones so a slow controller costs fewer requests.
+pub fn queue(pending: &mut VecDeque<Vec<u8>>, pieces: Vec<Vec<u8>>) {
+    for piece in pieces {
+        match pending.back_mut() {
+            Some(last) if last.len() + piece.len() <= MAX_LOG_CHUNK_BYTES => {
+                last.extend_from_slice(&piece);
+            }
+            _ => pending.push_back(piece),
+        }
+    }
+}
+
+/// How long one piece may be refused with transient errors before it is given up.
+const MAX_PIECE_OUTAGE: Duration = Duration::from_secs(600);
+
 /// What the uploader finally did. A fault is also sent on the live channel so a running job can
 /// stop before the harness exits.
 pub struct LogUpload {
@@ -193,6 +209,7 @@ async fn send_one(
     let mut data = String::from_utf8_lossy(&bytes).into_owned();
     let mut attempts = 0u32;
     let mut outages = 0u32;
+    let began = tokio::time::Instant::now();
     loop {
         if offset >= MAX_LOG_BYTES || data.is_empty() {
             return Ok(Sent {
@@ -263,9 +280,9 @@ async fn send_one(
             }
             Err(error) => match fault_of(&error) {
                 Some(fault) => return Err(fault),
-                // A skipped piece would leave a hole no replay can line up with; the lease
-                // check ends the job if the controller stays away.
-                None if error.is_transient() => {
+                // A skipped piece leaves a hole no replay can line up with, so only a very
+                // long outage of the log route gives one up.
+                None if error.is_transient() && began.elapsed() < MAX_PIECE_OUTAGE => {
                     outages = outages.saturating_add(1);
                     if outages == 6 {
                         warn!(job = %job_id, error = %error.message(), "log upload is waiting on the controller");
@@ -273,7 +290,7 @@ async fn send_one(
                     tokio::time::sleep(Duration::from_millis(200u64 << outages.min(4))).await;
                 }
                 None => {
-                    debug!(
+                    warn!(
                         job = %job_id,
                         error = %error.message(),
                         "dropping a log chunk the controller refused"

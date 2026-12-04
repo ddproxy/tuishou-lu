@@ -187,8 +187,8 @@ enum UploadFault {
     Forbidden,
 }
 
-/// The least time adoption waits out an unreachable controller.
-const MIN_ADOPTION_RETRY: Duration = Duration::from_secs(120);
+/// How long adoption waits out an unreachable controller.
+const ADOPTION_RETRY: Duration = Duration::from_secs(300);
 
 /// How long a finished job may spend uploading the rest of its log.
 const FINAL_UPLOAD_BUDGET: Duration = Duration::from_secs(30);
@@ -532,16 +532,21 @@ impl Agent {
                     .is_some_and(|name| name == job_id.as_str());
             let staged = in_work_dir && saved.cwd.join(".git").join("lu-staged").is_file();
             // A harness that finished while the agent was down still has a result to report.
-            let finished = exit_recorded(&saved.log_file);
             let identity = saved.identity.clone().filter(|recorded| {
-                finished || process_identity(saved.pid).as_ref() == Some(recorded)
+                exit_recorded(&saved.log_file)
+                    || process_identity(saved.pid).as_ref() == Some(recorded)
             });
             let current_process = saved.pid != 0 && saved.pid == saved.pgid;
             let Some(identity) = identity else {
                 self.refuse_adoption(&saved, "the recorded harness is gone or unproven");
                 continue;
             };
+            // Paths are rebuilt from the job id, so a tampered record cannot name other files.
+            let own_files = saved.log_file == self.state.log_path(&job_id)
+                && (saved.task_file == saved.cwd.join(".git").join("lu-task.md")
+                    || saved.task_file == self.work_dir.join(format!("{job_id}.task.md")));
             if !staged
+                || !own_files
                 || !current_process
                 || !saved.task_file.exists()
                 || !self.harness_profiles.contains_key(&saved.spec.harness)
@@ -566,6 +571,12 @@ impl Agent {
                     self.refuse_adoption(&saved, "the lease is not current");
                     continue;
                 }
+            }
+            // The harness may have finished while the controller was being waited for.
+            let finished = exit_recorded(&saved.log_file);
+            if !finished && process_identity(saved.pid).as_ref() != Some(&identity) {
+                self.refuse_adoption(&saved, "the recorded harness is gone");
+                continue;
             }
             let mut remaining =
                 Duration::from_secs(saved.spec.timeout_secs).saturating_sub(saved.elapsed());
@@ -597,17 +608,16 @@ impl Agent {
         adopted
     }
 
-    /// An unreachable controller says nothing about the lease, so transient errors are retried
-    /// for as long as the recorded run could still be wanted.
+    /// An unreachable controller says nothing about the lease, so transient errors are retried,
+    /// but not for long: nothing else watches the harness meanwhile.
     async fn renew_for_adoption(&self, job_id: &JobId, saved: &SavedRun) -> Result<bool, ApiError> {
-        let window = Duration::from_secs(saved.spec.timeout_secs)
-            .saturating_sub(saved.elapsed())
-            .max(MIN_ADOPTION_RETRY);
-        let deadline = Instant::now() + window;
+        let deadline = Instant::now() + ADOPTION_RETRY;
         let mut backoff = Backoff::new();
         loop {
+            let oversized =
+                std::fs::metadata(&saved.log_file).is_ok_and(|log| log.len() > MAX_HARNESS_OUTPUT);
             match self.controller.renew(job_id, saved.epoch).await {
-                Err(error) if error.is_transient() && Instant::now() < deadline => {
+                Err(error) if error.is_transient() && !oversized && Instant::now() < deadline => {
                     warn!(
                         job = %job_id,
                         error = %printable(&error.to_string()),
@@ -638,7 +648,7 @@ impl Agent {
         let mut shutdown = Box::pin(shutdown);
         let adopted = tokio::select! {
             biased;
-            // The records stay, so the next start can still adopt.
+            // Nothing is adopted yet; a unit that sweeps on stop also ends the harness.
             () = shutdown.as_mut() => return Ok(()),
             adopted = this.adopt_before_start() => adopted,
         };
@@ -1732,7 +1742,7 @@ impl Agent {
                                 }
                                 None => marker_deadline = None,
                             }
-                            pending.extend(decoder.push(&chunk.bytes));
+                            logs::queue(&mut pending, decoder.push(&chunk.bytes));
                         }
                         None => break,
                     }
@@ -1793,17 +1803,17 @@ impl Agent {
                     outcome = &mut wait => break outcome,
                     Some(chunk) = output.recv() => {
                         tail.push(&chunk.bytes);
-                        pending.extend(decoder.push(&chunk.bytes));
+                        logs::queue(&mut pending, decoder.push(&chunk.bytes));
                     }
                 }
             };
             while let Ok(chunk) = output.try_recv() {
                 tail.push(&chunk.bytes);
-                pending.extend(decoder.push(&chunk.bytes));
+                logs::queue(&mut pending, decoder.push(&chunk.bytes));
             }
             outcome
         };
-        pending.extend(decoder.finish());
+        logs::queue(&mut pending, decoder.finish());
         // The lease is no longer renewed here, so a normal end gets less than one lease to upload.
         let budget = if end == JobEnd::Shutdown {
             Duration::from_secs(5)

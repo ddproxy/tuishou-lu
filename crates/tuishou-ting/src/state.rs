@@ -98,7 +98,8 @@ impl StateStore {
                 "harness state path is not a real directory",
             ));
         }
-        Ok(())
+        // Fails for a directory another account made, and closes one left open.
+        fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))
     }
 
     pub(crate) fn log_path(&self, job_id: &JobId) -> PathBuf {
@@ -209,6 +210,20 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_state_directory_is_closed() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let store = StateStore::new(&parent.path().join("work"));
+        store.prepare().expect("create");
+        fs::set_permissions(&store.root, fs::Permissions::from_mode(0o770)).expect("open up");
+        store.prepare().expect("prepare");
+        let mode = fs::metadata(&store.root)
+            .expect("state")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 
     #[test]
     fn a_read_only_parent_keeps_the_state_inside_the_work_directory() {
