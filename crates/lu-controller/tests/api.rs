@@ -4595,13 +4595,45 @@ async fn mirror_failures_return_typed_sync_errors_and_do_not_leak_paths() {
     spec.git_ref = "main".to_owned();
     spec.source.git_ref = "main".to_owned();
     let submitted = post_job(srv.addr, &spec).await;
-    assert_eq!(status(&submitted), 500, "{submitted}");
+    assert_eq!(status(&submitted), 503, "{submitted}");
+    let v: serde_json::Value = serde_json::from_str(body_str(&submitted)).unwrap();
+    assert_eq!(v["error"], "repo_sync_failed", "{submitted}");
     assert!(
-        body_str(&submitted).contains("internal error"),
+        v["kind"] == "remote" || v["kind"] == "filesystem",
         "{submitted}"
     );
     assert!(
         !body_str(&submitted).contains("absent-repository"),
+        "{submitted}"
+    );
+    let _ = srv.shutdown.send(());
+}
+
+#[tokio::test]
+async fn job_submission_credential_failure_returns_typed_error_without_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = repo_entry(&format!("file://{}/missing", tmp.path().display()));
+    let credential = tmp.path().join("credential");
+    let secret = "super-secret-token";
+    std::fs::write(&credential, format!("user:{secret}\n")).unwrap();
+    std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o644)).unwrap();
+    repo.credential_file = Some(credential.display().to_string());
+    let url = repo.url.clone();
+    let srv = start_server_with_repos(vec![repo]).await;
+
+    let mut spec = sample_spec(None);
+    spec.repo = url.clone();
+    spec.source.repo = url;
+    spec.git_ref = "main".to_owned();
+    spec.source.git_ref = "main".to_owned();
+    let submitted = post_job(srv.addr, &spec).await;
+    assert_eq!(status(&submitted), 503, "{submitted}");
+    let v: serde_json::Value = serde_json::from_str(body_str(&submitted)).unwrap();
+    assert_eq!(v["error"], "repo_sync_failed", "{submitted}");
+    assert_eq!(v["kind"], "credential", "{submitted}");
+    assert!(!submitted.contains(secret), "{submitted}");
+    assert!(
+        !submitted.contains("user:super-secret-token"),
         "{submitted}"
     );
     let _ = srv.shutdown.send(());
