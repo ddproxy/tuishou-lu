@@ -55,6 +55,27 @@ pub(crate) struct StateStore {
 }
 
 impl StateStore {
+    /// Opens the state beside the work directory, or hidden inside it when the parent is not
+    /// writable. Startup cleanup only removes staged job directories, so both survive it.
+    pub(crate) fn open(work_dir: &Path) -> io::Result<Self> {
+        let beside = Self::new(work_dir);
+        match beside.prepare() {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                let inside = Self {
+                    root: work_dir.join(".harness-state"),
+                };
+                inside.prepare()?;
+                Ok(inside)
+            }
+            prepared => prepared.map(|()| beside),
+        }
+    }
+
     pub(crate) fn new(work_dir: &Path) -> Self {
         // Named after the work directory, so agents with sibling work directories stay apart.
         let mut name = work_dir.file_name().unwrap_or_default().to_os_string();
@@ -183,4 +204,21 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_only_parent_keeps_the_state_inside_the_work_directory() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let work = parent.path().join("work");
+        fs::create_dir(&work).expect("work dir");
+        let mode = |mode| fs::set_permissions(parent.path(), fs::Permissions::from_mode(mode));
+        mode(0o500).expect("lock the parent");
+        let opened = StateStore::open(&work);
+        mode(0o700).expect("unlock the parent");
+        assert_eq!(opened.expect("state").root, work.join(".harness-state"));
+    }
 }

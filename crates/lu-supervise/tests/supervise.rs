@@ -393,3 +393,43 @@ async fn a_missing_program_with_a_log_is_a_spawn_failure() {
     let outcome = Supervisor::spawn(spec, limits()).wait().await;
     assert!(matches!(outcome, Outcome::SpawnFailed(_)), "{outcome:?}");
 }
+
+#[tokio::test]
+async fn writing_to_dev_stderr_does_not_truncate_the_log() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("log");
+    let spec = sh("echo one; echo two >/dev/stderr; echo three >/dev/stdout").log_file(&log);
+    let mut run = Supervisor::spawn(spec, limits());
+    let output = tokio::spawn(drain(run.output()));
+    assert_eq!(run.wait().await, Outcome::Exited(0));
+    assert_eq!(output.await.expect("output"), b"one\ntwo\nthree\n");
+}
+
+#[tokio::test]
+async fn a_background_child_holding_the_log_does_not_hold_the_run_open() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec = sh("sleep 30 & echo done; exit 4").log_file(dir.path().join("log"));
+    let started = Instant::now();
+    assert_eq!(
+        Supervisor::spawn(spec, limits()).wait().await,
+        Outcome::Exited(4)
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn a_terminated_harness_keeps_its_grace_period_with_a_log() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("log");
+    let script =
+        "trap 'sleep 0.2; echo cleaned; exit 0' TERM; echo ready; while :; do sleep 0.05; done";
+    let mut bounds = limits();
+    bounds.grace = Duration::from_secs(3);
+    let mut run = Supervisor::spawn(sh(script).log_file(&log), bounds);
+    let mut output = run.output();
+    output.recv().await.expect("ready");
+    run.stop();
+    let rest = tokio::spawn(drain(output));
+    assert_eq!(run.wait().await, Outcome::Stopped);
+    assert_eq!(rest.await.expect("rest"), b"cleaned\n");
+}

@@ -65,6 +65,51 @@ pub fn split_lossy(bytes: &[u8]) -> Vec<String> {
     out
 }
 
+/// Converts a byte stream to log pieces independently of how it was read, so a replay after a
+/// restart produces the same bytes as the first upload.
+#[derive(Debug, Default)]
+pub struct LossyStream {
+    partial: Vec<u8>,
+}
+
+impl LossyStream {
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.partial.extend_from_slice(bytes);
+        let rest = self
+            .partial
+            .split_off(self.partial.len() - unfinished(&self.partial));
+        Self::pieces(&std::mem::replace(&mut self.partial, rest))
+    }
+
+    /// Releases a character the stream ended in the middle of.
+    pub fn finish(&mut self) -> Vec<Vec<u8>> {
+        Self::pieces(&std::mem::take(&mut self.partial))
+    }
+
+    fn pieces(bytes: &[u8]) -> Vec<Vec<u8>> {
+        split_lossy(bytes)
+            .into_iter()
+            .map(String::into_bytes)
+            .collect()
+    }
+}
+
+/// How many trailing bytes may be the start of a character still being read.
+fn unfinished(bytes: &[u8]) -> usize {
+    for (back, byte) in bytes.iter().rev().take(3).enumerate() {
+        if byte & 0xC0 != 0x80 {
+            let width = match byte {
+                0xF0.. => 4,
+                0xE0.. => 3,
+                0xC0.. => 2,
+                _ => 1,
+            };
+            return if width > back + 1 { back + 1 } else { 0 };
+        }
+    }
+    0
+}
+
 /// What the uploader finally did. A fault is also sent on the live channel so a running job can
 /// stop before the harness exits.
 pub struct LogUpload {
@@ -147,6 +192,7 @@ async fn send_one(
 ) -> Result<Sent, UploadFault> {
     let mut data = String::from_utf8_lossy(&bytes).into_owned();
     let mut attempts = 0u32;
+    let mut outages = 0u32;
     loop {
         if offset >= MAX_LOG_BYTES || data.is_empty() {
             return Ok(Sent {
@@ -217,21 +263,14 @@ async fn send_one(
             }
             Err(error) => match fault_of(&error) {
                 Some(fault) => return Err(fault),
+                // Skipping a piece would leave a hole that a replay cannot line up with, so wait.
+                // The lease check ends the job if the controller stays away.
                 None if error.is_transient() => {
-                    attempts = attempts.saturating_add(1);
-                    if attempts >= 6 {
-                        warn!(
-                            job = %job_id,
-                            error = %error.message(),
-                            "dropping a log chunk after repeated transient failures"
-                        );
-                        return Ok(Sent {
-                            next: offset,
-                            ahead: 0,
-                            fault: None,
-                        });
+                    outages = outages.saturating_add(1);
+                    if outages == 6 {
+                        warn!(job = %job_id, error = %error.message(), "log upload is waiting on the controller");
                     }
-                    tokio::time::sleep(Duration::from_millis(200u64 << attempts.min(4))).await;
+                    tokio::time::sleep(Duration::from_millis(200u64 << outages.min(4))).await;
                 }
                 None => {
                     debug!(

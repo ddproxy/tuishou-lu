@@ -35,15 +35,22 @@ const FILE_STALL: Duration = Duration::from_secs(30);
 /// Signals are caught, not ignored, so the harness still receives their default action.
 const RECORDER: &str = r#"trap : HUP INT TERM
 status=$1
-shift
-record() { printf '%s' "$1" >"$status.tmp" && mv -f "$status.tmp" "$status"; }
+limit=$2
+shift 2
+record() { printf '%s' "$1" >"$status.tmp" && command -p mv -f "$status.tmp" "$status"; }
 command -v "$1" >/dev/null || { record "spawn-failed $1 was not found"; exit 127; }
-"$@"
-code=$?
-record "exited $code"
-exit "$code""#;
+{
+  trap : HUP INT TERM
+  command -p timeout --foreground -k 10 "$limit" "$@"
+  record "exited $?"
+  # Ends whatever the harness left behind when no supervisor is there to do it.
+  (command -p sleep 30; kill -s KILL 0) >/dev/null 2>&1 &
+} 2>&1 | { trap '' HUP INT TERM; command -p cat; }"#;
 
-fn recorded(spec: &CommandSpec) -> CommandSpec {
+/// How far past the supervisor's own wall timeout the recorder's backstop fires.
+const BACKSTOP_MARGIN: Duration = Duration::from_secs(60);
+
+fn recorded(spec: &CommandSpec, limits: &Limits) -> CommandSpec {
     let Some(log) = &spec.log_file else {
         return spec.clone();
     };
@@ -51,6 +58,8 @@ fn recorded(spec: &CommandSpec) -> CommandSpec {
     wrapped.program = PathBuf::from("/bin/sh");
     wrapped.args = vec!["-c".into(), RECORDER.into(), "lu-harness".into()];
     wrapped.args.push(status_path(log).into_os_string());
+    let backstop = limits.wall_timeout.saturating_add(BACKSTOP_MARGIN);
+    wrapped.args.push(backstop.as_secs().to_string().into());
     wrapped.args.push(spec.program.clone().into_os_string());
     wrapped.args.extend(spec.args.iter().cloned());
     wrapped
@@ -83,8 +92,9 @@ impl Supervisor {
     ///
     /// A spawn failure is not an error here: it is reported by the returned
     /// [`Running::wait`] as [`Outcome::SpawnFailed`]. When `spec` names a log
-    /// file, the harness runs under `/bin/sh`, which writes its exit status beside
-    /// the log so an adopted run can report it; a signal death reads as `128 + n`.
+    /// file, the harness runs under `/bin/sh`: its output reaches the log through a
+    /// pipe, so reopening `/dev/stderr` cannot truncate it, and its exit status is
+    /// written beside the log for an adopted run. A signal death reads as `128 + n`.
     pub fn spawn(spec: CommandSpec, limits: Limits) -> Running {
         let stdin_bytes = spec.stdin.clone();
         let (stdout, stderr) = match open_log(&spec) {
@@ -94,7 +104,7 @@ impl Supervisor {
         if let Some(log) = &spec.log_file {
             let _ = std::fs::remove_file(status_path(log));
         }
-        let mut command = build(&recorded(&spec), stdout, stderr);
+        let mut command = build(&recorded(&spec, &limits), stdout, stderr);
         let (out_tx, out_rx) = mpsc::channel::<OutputChunk>(CHANNEL_CAPACITY);
         let control = Arc::new(Control::default());
 
@@ -488,7 +498,7 @@ async fn supervise(job: Job) {
     tokio::pin!(wall);
 
     let finish = tokio::select! {
-        status = child.wait() => Finish::Status(status),
+        status = wait_harness(&mut child, status_file.as_deref(), pgid) => Finish::Status(status),
         () = &mut wall => Finish::Reason(Outcome::WallTimeout),
         () = control.stop.notified() => Finish::Reason(Outcome::Stopped),
         trip = trip_rx.recv() => Finish::Reason(match trip {
@@ -502,10 +512,10 @@ async fn supervise(job: Job) {
         Finish::Status(status) => {
             // The direct child is gone; end any descendant still in the group.
             let _ = kill_process_group(pgid, Signal::KILL);
-            let outcome = match status_file.as_deref().and_then(read_status) {
-                Some(failed @ Outcome::SpawnFailed(_)) => failed,
-                _ => status_to_outcome(status),
-            };
+            let outcome = status_file
+                .as_deref()
+                .and_then(read_status)
+                .unwrap_or_else(|| status_to_outcome(status));
             // A short-lived harness can write a large file and exit before the tailer
             // reads the excess. The file is authoritative for the output cap.
             let outcome = if file_over_limit(log_path.as_deref(), limits.max_output_bytes) {
@@ -548,6 +558,31 @@ async fn supervise(job: Job) {
         let _ = idle.await;
     }
     let _ = outcome_tx.send(outcome);
+}
+
+/// Waits for the direct child. Under the recorder that is also waiting on anything holding the
+/// output pipe, so once the harness's status appears the stragglers get only a short drain.
+async fn wait_harness(
+    child: &mut Child,
+    status_file: Option<&Path>,
+    pgid: Pid,
+) -> std::io::Result<ExitStatus> {
+    let Some(status_file) = status_file else {
+        return child.wait().await;
+    };
+    loop {
+        tokio::select! {
+            status = child.wait() => return status,
+            () = tokio::time::sleep(ADOPT_POLL) => {}
+        }
+        if status_file.exists() {
+            if let Ok(status) = tokio::time::timeout(READER_DRAIN, child.wait()).await {
+                return status;
+            }
+            let _ = kill_process_group(pgid, Signal::KILL);
+            return child.wait().await;
+        }
+    }
 }
 
 async fn watch_adopted(task: Adopted) {
@@ -614,6 +649,8 @@ async fn watch_adopted(task: Adopted) {
     let outcome = match finish {
         Finish::Status(_) => unreachable!("an adopted run has no child status"),
         Finish::Gone => {
+            // The recorder may still be copying the last of the output.
+            wait_for_exit(pid, READER_DRAIN).await;
             // Without a status the verdict is unknown, which is the node's failure, not the job's.
             let outcome = read_status(&status_file).unwrap_or_else(|| {
                 Outcome::SpawnFailed("adopted harness left no exit status".to_owned())

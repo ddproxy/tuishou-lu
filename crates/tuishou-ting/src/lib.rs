@@ -187,6 +187,12 @@ enum UploadFault {
     Forbidden,
 }
 
+/// The least time adoption waits out an unreachable controller.
+const MIN_ADOPTION_RETRY: Duration = Duration::from_secs(120);
+
+/// How long a finished job may spend uploading the rest of its log.
+const FINAL_UPLOAD_BUDGET: Duration = Duration::from_secs(30);
+
 /// Aborts a task when dropped, so a background reader never outlives the agent loop.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -324,9 +330,7 @@ impl Agent {
             .map_err(|error| AgentError::Config(format!("name: {error}")))?;
         let work_dir = PathBuf::from(&config.work_dir);
         create_work_dir(&work_dir)?;
-        let state = StateStore::new(&work_dir);
-        state
-            .prepare()
+        let state = StateStore::open(&work_dir)
             .map_err(|error| AgentError::Config(format!("harness state: {error}")))?;
         let workspace_config = config.workspace.clone().unwrap_or_default();
         let default_policy = workspace_config
@@ -547,7 +551,7 @@ impl Agent {
             }
             // Renew with the recorded epoch before touching the harness: a stale
             // epoch, a cancel request or a lost lease all refuse adoption.
-            match self.controller.renew(&job_id, saved.epoch).await {
+            match self.renew_for_adoption(&job_id, &saved).await {
                 Ok(false) => {}
                 Ok(true) => {
                     self.refuse_adoption(&saved, "the controller asked to cancel");
@@ -593,6 +597,29 @@ impl Agent {
         adopted
     }
 
+    /// An unreachable controller says nothing about the lease, so transient errors are retried
+    /// for as long as the recorded run could still be wanted.
+    async fn renew_for_adoption(&self, job_id: &JobId, saved: &SavedRun) -> Result<bool, ApiError> {
+        let window = Duration::from_secs(saved.spec.timeout_secs)
+            .saturating_sub(saved.elapsed())
+            .max(MIN_ADOPTION_RETRY);
+        let deadline = Instant::now() + window;
+        let mut backoff = Backoff::new();
+        loop {
+            match self.controller.renew(job_id, saved.epoch).await {
+                Err(error) if error.is_transient() && Instant::now() < deadline => {
+                    warn!(
+                        job = %job_id,
+                        error = %printable(&error.to_string()),
+                        "controller unavailable; keeping the recorded harness"
+                    );
+                    tokio::time::sleep(backoff.next()).await;
+                }
+                verdict => return verdict,
+            }
+        }
+    }
+
     fn refuse_adoption(&self, saved: &SavedRun, reason: &str) {
         warn!(job = %saved.job_id, "not adopting harness: {}", printable(reason));
         stop_orphan(saved.pgid, saved.identity.as_deref());
@@ -609,7 +636,12 @@ impl Agent {
     {
         let mut this = self;
         let mut shutdown = Box::pin(shutdown);
-        let adopted = this.adopt_before_start().await;
+        let adopted = tokio::select! {
+            biased;
+            // The records stay, so the next start can still adopt.
+            () = shutdown.as_mut() => return Ok(()),
+            adopted = this.adopt_before_start() => adopted,
+        };
         let adopted_ids: Vec<lu_staging::JobId> = adopted
             .iter()
             .filter_map(|(saved, _)| saved.job_id())
@@ -1595,8 +1627,10 @@ impl Agent {
         ));
 
         let mut tail = Tail::new(SUMMARY_TAIL_BYTES);
-        // Pieces waiting for the uploader. Output is read only once they are queued, so none is lost.
+        // Pieces waiting for the uploader. Output is never held back by the upload, and the
+        // harness output cap bounds what can pile up here.
         let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut decoder = logs::LossyStream::default();
         let mut end = JobEnd::Finished;
         let mut marker_line: Option<String> = None;
         let mut marker_deadline: Option<Instant> = None;
@@ -1677,7 +1711,7 @@ impl Agent {
                         permit.send(piece);
                     }
                 }
-                chunk = output.recv(), if pending.is_empty() => {
+                chunk = output.recv() => {
                     match chunk {
                         Some(chunk) => {
                             if let Some(observation) = &observation {
@@ -1699,9 +1733,7 @@ impl Agent {
                                 }
                                 None => marker_deadline = None,
                             }
-                            pending.extend(
-                                logs::split_lossy(&chunk.bytes).into_iter().map(String::into_bytes),
-                            );
+                            pending.extend(decoder.push(&chunk.bytes));
                         }
                         None => break,
                     }
@@ -1753,15 +1785,48 @@ impl Agent {
         }
 
         control.abort();
-        let outcome = running.wait().await;
-        for piece in pending.drain(..) {
-            if log_tx.send(piece).await.is_err() {
-                break;
+        // Output is drained while waiting: an unread stream would hold the supervisor open.
+        let outcome = {
+            let wait = running.wait();
+            tokio::pin!(wait);
+            let outcome = loop {
+                tokio::select! {
+                    outcome = &mut wait => break outcome,
+                    Some(chunk) = output.recv() => {
+                        tail.push(&chunk.bytes);
+                        pending.extend(decoder.push(&chunk.bytes));
+                    }
+                }
+            };
+            while let Ok(chunk) = output.try_recv() {
+                tail.push(&chunk.bytes);
+                pending.extend(decoder.push(&chunk.bytes));
             }
+            outcome
+        };
+        pending.extend(decoder.finish());
+        // The lease is no longer renewed here, so a normal end gets less than one lease to upload.
+        let budget = if end == JobEnd::Shutdown {
+            Duration::from_secs(5)
+        } else {
+            FINAL_UPLOAD_BUDGET
+        };
+        let abort_upload = uploader.abort_handle();
+        let uploaded = tokio::time::timeout(budget, async {
+            for piece in pending.drain(..) {
+                if log_tx.send(piece).await.is_err() {
+                    break;
+                }
+            }
+            drop(log_tx);
+            let _ = stop_tx.send(());
+            uploader.await
+        })
+        .await;
+        if uploaded.is_err() {
+            warn!(job = %job_id, "gave up uploading the rest of the log");
+            abort_upload.abort();
         }
-        drop(log_tx);
-        let _ = stop_tx.send(());
-        let uploaded = tokio::time::timeout(Duration::from_secs(5), uploader).await;
 
         match end {
             JobEnd::Stale => return Ok(end),
