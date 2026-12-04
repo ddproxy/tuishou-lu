@@ -43,10 +43,13 @@ that can read another harness's environment is a limit of uid sharing, not a bou
 provides.
 
 The socket is a small attack surface: one bounded JSON line per frame (the frame is capped at 272
-KiB: `MAX_TASK_BYTES` plus a 16 KiB framing allowance), a request rate limit, no shelling out, and
-strict decoding. A frame carries the job's capability and one scope request; the capability is
-checked in constant time before the request is forwarded and is stripped before the controller
-call. The workspace forbids `unsafe_code`; peer credentials come from a safe crate.
+KiB: `MAX_TASK_BYTES` plus a 16 KiB framing allowance), at most 16 open connections per job socket,
+a 5 second deadline to finish sending the request line, a request rate limit, no shelling out, and
+strict decoding. An extra connection is closed immediately, and the read deadline covers only the
+request line: a controller call that takes longer is not cut off. A frame carries the job's
+capability and one scope request; the capability is checked in constant time before the request is
+forwarded and is stripped before the controller call. The workspace forbids `unsafe_code`; peer
+credentials come from a safe crate.
 
 The socket dies when the job reaches a terminal state, loses its lease, changes epoch or is
 cancelled. A retry or a fresh attempt gets a fresh socket. Requests from a stale socket are refused

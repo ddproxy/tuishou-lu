@@ -23,7 +23,7 @@ use lu_proto::{
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 
 /// Maximum requests per job socket in a rolling minute. The controller has the real spawn cap;
@@ -33,6 +33,12 @@ const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// Requests and replies are one line each. This is allowance for JSON escaping around a 64 KiB
 /// task plus framing; the decoder still enforces the exact byte cap.
 const WIRE_SLACK: usize = 4096;
+/// Upper bound on open connections per job socket; excess connections are closed immediately so
+/// they cannot hold a slot or a task while waiting.
+const MAX_SOCKET_CONNECTIONS: usize = 16;
+/// Time allowed to finish sending the request line. The controller call that follows is outside
+/// this deadline, so a slow but legitimate controller response is still delivered.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Owns the listener and its private directory. Dropping it stops the accept loop and removes the
 /// socket, so every terminal path in the job loop tears the endpoint down.
@@ -150,6 +156,7 @@ impl JobSocket {
             uid,
             capability: capability.clone(),
             rate: Mutex::new(VecDeque::new()),
+            connections: Arc::new(Semaphore::new(MAX_SOCKET_CONNECTIONS)),
         });
         let task = tokio::spawn(accept_loop(listener, state, stop_rx));
         Ok(Self {
@@ -238,6 +245,7 @@ struct SocketState {
     uid: u32,
     capability: String,
     rate: Mutex<VecDeque<Instant>>,
+    connections: Arc<Semaphore>,
 }
 
 impl SocketState {
@@ -270,8 +278,14 @@ async fn accept_loop(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _)) => {
+                        let Ok(permit) = Arc::clone(&state.connections).try_acquire_owned() else {
+                            // Close the excess stream immediately instead of letting it wait for a slot.
+                            drop(stream);
+                            continue;
+                        };
                         let state = Arc::clone(&state);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             handle_connection(stream, state).await;
                         });
                     }
@@ -290,7 +304,15 @@ pub(crate) fn peer_allowed(peer_uid: u32, expected_uid: u32) -> bool {
     peer_uid == expected_uid
 }
 
-async fn handle_connection(mut stream: UnixStream, state: Arc<SocketState>) {
+async fn handle_connection(stream: UnixStream, state: Arc<SocketState>) {
+    handle_connection_with_timeout(stream, state, REQUEST_READ_TIMEOUT).await;
+}
+
+async fn handle_connection_with_timeout(
+    mut stream: UnixStream,
+    state: Arc<SocketState>,
+    read_timeout: Duration,
+) {
     let cred = match stream.peer_cred() {
         Ok(cred) => cred,
         Err(_) => return,
@@ -299,12 +321,21 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<SocketState>) {
         let _ = write_scope_error(&mut stream, ApiError::Forbidden, None, None).await;
         return;
     }
-    let bytes = match read_bounded_line(&mut stream).await {
-        Ok(bytes) => bytes,
-        Err(_) => {
+    let bytes = match tokio::time::timeout(read_timeout, read_bounded_line(&mut stream)).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => {
             let error = ApiError::BadRequest {
                 status: 400,
                 message: "invalid socket request".to_owned(),
+            };
+            let _ = write_scope_error(&mut stream, error, None, None).await;
+            return;
+        }
+        Err(_) => {
+            // Only the request line is under the deadline; the controller call below is not.
+            let error = ApiError::BadRequest {
+                status: 408,
+                message: "socket request timed out".to_owned(),
             };
             let _ = write_scope_error(&mut stream, error, None, None).await;
             return;
@@ -518,8 +549,13 @@ fn capability_matches(provided: &str, expected: &str) -> bool {
 mod tests {
     use super::*;
     use crate::tests::{Call, FakeController};
-    use lu_proto::{ScopeResponse, ScopeResult, SCOPE_SOURCE};
+    use lu_client::{DependencyView, PollRequest};
+    use lu_proto::{
+        ArtifactName, Completion, LogChunk, ScopeRequest, ScopeResponse, ScopeResult, SCOPE_SOURCE,
+    };
+    use std::future::Future;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::pin::Pin;
 
     #[test]
     fn peer_check_accepts_only_the_expected_uid() {
@@ -554,6 +590,103 @@ mod tests {
         let mut out = Vec::new();
         let _ = stream.read_to_end(&mut out).await;
         String::from_utf8_lossy(&out).trim().to_owned()
+    }
+
+    fn connection_state(controller: Arc<dyn Controller>) -> Arc<SocketState> {
+        Arc::new(SocketState {
+            controller,
+            job_id: JobId::new(),
+            epoch: 1,
+            uid: std::fs::metadata("/proc/self")
+                .map(|meta| meta.uid())
+                .unwrap_or(0),
+            capability: "fixture-capability".to_owned(),
+            rate: Mutex::new(VecDeque::new()),
+            connections: Arc::new(Semaphore::new(MAX_SOCKET_CONNECTIONS)),
+        })
+    }
+
+    /// Answers scope calls slowly so a test can show the read deadline has already ended.
+    struct SlowScopeController {
+        delay: Duration,
+    }
+
+    impl Controller for SlowScopeController {
+        fn poll<'a>(
+            &'a self,
+            _request: &'a PollRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<lu_proto::AgentEvent>, ApiError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn start<'a>(
+            &'a self,
+            _id: &'a JobId,
+            _epoch: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn renew<'a>(
+            &'a self,
+            _id: &'a JobId,
+            _epoch: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, ApiError>> + Send + 'a>> {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn append_log<'a>(
+            &'a self,
+            _chunk: &'a LogChunk,
+        ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn put_artifact<'a>(
+            &'a self,
+            _id: &'a JobId,
+            _epoch: u64,
+            _name: ArtifactName,
+            _bytes: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn deps<'a>(
+            &'a self,
+            _id: &'a JobId,
+            _epoch: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<DependencyView>, ApiError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn dep_diff<'a>(
+            &'a self,
+            _id: &'a JobId,
+            _dep: &'a JobId,
+            _epoch: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ApiError>> + Send + 'a>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _completion: &'a Completion,
+        ) -> Pin<Box<dyn Future<Output = Result<(), ApiError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn scope<'a>(
+            &'a self,
+            _request: &'a ScopeRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ScopeResponse, ApiError>> + Send + 'a>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                Err(ApiError::Forbidden)
+            })
+        }
     }
 
     #[tokio::test]
@@ -753,6 +886,7 @@ mod tests {
             uid: expected,
             capability: "fixture-capability".to_owned(),
             rate: Mutex::new(VecDeque::new()),
+            connections: Arc::new(Semaphore::new(MAX_SOCKET_CONNECTIONS)),
         });
         let task = tokio::spawn(handle_connection(server, state));
         client
@@ -779,6 +913,74 @@ mod tests {
         });
         assert!(read_bounded_line(&mut server).await.is_err());
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_silent_connection_hits_the_read_deadline() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let state = connection_state(Arc::new(FakeController::new()));
+        let deadline = Duration::from_millis(50);
+        let task = tokio::spawn(handle_connection_with_timeout(server, state, deadline));
+        let started = Instant::now();
+        let reply = tokio::time::timeout(Duration::from_secs(2), read_line(&mut client))
+            .await
+            .expect("a silent connection should not wait forever");
+        assert!(started.elapsed() >= deadline);
+        let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(value["error"]["code"], "bad_request", "{reply}");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_slow_controller_call_is_not_cut_by_the_read_deadline() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let state = connection_state(Arc::new(SlowScopeController {
+            delay: Duration::from_millis(200),
+        }));
+        let task = tokio::spawn(handle_connection_with_timeout(
+            server,
+            state,
+            Duration::from_millis(50),
+        ));
+        let mut line = serde_json::to_vec(&socket_request(
+            "fixture-capability",
+            ScopeAction::JobContext,
+            None,
+        ))
+        .unwrap();
+        line.push(b'\n');
+        client.write_all(&line).await.unwrap();
+        client.flush().await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), read_line(&mut client))
+            .await
+            .expect("a slow controller response should still be delivered");
+        let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(value["error"]["code"], "forbidden", "{reply}");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_excess_connection_is_closed_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = JobSocket::start(
+            Arc::new(FakeController::new()),
+            &JobId::new(),
+            1,
+            tmp.path(),
+            None,
+        )
+        .unwrap();
+        let mut held = Vec::new();
+        for _ in 0..=MAX_SOCKET_CONNECTIONS {
+            held.push(UnixStream::connect(socket.path()).await.unwrap());
+        }
+        let mut excess = held.pop().unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(1), excess.read(&mut byte))
+            .await
+            .expect("an excess connection should be closed, not kept waiting")
+            .unwrap();
+        assert_eq!(read, 0);
     }
 
     #[test]
@@ -808,6 +1010,7 @@ mod tests {
             uid: 0,
             capability: "fixture-capability".to_owned(),
             rate: Mutex::new(VecDeque::new()),
+            connections: Arc::new(Semaphore::new(MAX_SOCKET_CONNECTIONS)),
         };
         for _ in 0..SOCKET_RATE_LIMIT {
             assert!(state.allow_request());
