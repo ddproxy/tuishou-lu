@@ -25,7 +25,7 @@ versioning.
 - `GET /v1/events` streams job and node state changes over SSE with `Last-Event-ID` resume.
 - Private local state records one harness so an agent restart can adopt it.
 - An adopted harness resumes log upload, heartbeats and completion under its original epoch.
-- A transient systemd scope contains the harness when a manager is available.
+- Breaking: `ting.service` uses `KillMode=process`, and a logged harness runs under `/bin/sh`.
 - `[controller] mirror_refresh_interval` (default `"0"`) refreshes configured mirrors in the background.
 - `/v1/status` and `lu status` report per-repository `refreshed_at` and `refresh_error`.
 

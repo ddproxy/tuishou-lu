@@ -80,6 +80,8 @@ pub async fn upload_loop(
     fault_tx: mpsc::Sender<UploadFault>,
 ) -> LogUpload {
     let mut offset = 0u64;
+    // Bytes the controller already holds, as after a restart that replays the log from its start.
+    let mut stored = 0u64;
     let mut stopping = false;
     loop {
         let item = if stopping {
@@ -100,15 +102,19 @@ pub async fn upload_loop(
                 },
             }
         };
-        let Some(item) = item else {
+        let Some(mut item) = item else {
             break;
         };
+        let skip = usize::try_from(stored).map_or(item.len(), |stored| stored.min(item.len()));
+        item.drain(..skip);
+        stored -= skip as u64;
         if item.is_empty() {
             continue;
         }
         match send_one(&controller, &job_id, epoch, offset, item).await {
-            Ok(Sent { next, fault }) => {
+            Ok(Sent { next, ahead, fault }) => {
                 offset = next;
+                stored = ahead;
                 if let Some(fault) = fault {
                     let _ = fault_tx.send(fault).await;
                     return LogUpload { fault: Some(fault) };
@@ -125,6 +131,8 @@ pub async fn upload_loop(
 
 struct Sent {
     next: u64,
+    /// Bytes past this piece that the controller already stores.
+    ahead: u64,
     fault: Option<UploadFault>,
 }
 
@@ -143,6 +151,7 @@ async fn send_one(
         if offset >= MAX_LOG_BYTES || data.is_empty() {
             return Ok(Sent {
                 next: offset,
+                ahead: 0,
                 fault: None,
             });
         }
@@ -157,6 +166,7 @@ async fn send_one(
         if data.is_empty() {
             return Ok(Sent {
                 next: offset,
+                ahead: 0,
                 fault: None,
             });
         }
@@ -170,6 +180,7 @@ async fn send_one(
             Ok(stored_len) => {
                 return Ok(Sent {
                     next: stored_len,
+                    ahead: 0,
                     fault: None,
                 });
             }
@@ -181,6 +192,7 @@ async fn send_one(
                     if skip >= data.len() {
                         return Ok(Sent {
                             next: length,
+                            ahead: (skip - data.len()) as u64,
                             fault: None,
                         });
                     }
@@ -198,6 +210,7 @@ async fn send_one(
                     debug!(job = %job_id, "giving up on a log chunk after repeated conflicts");
                     return Ok(Sent {
                         next: offset,
+                        ahead: 0,
                         fault: None,
                     });
                 }
@@ -214,6 +227,7 @@ async fn send_one(
                         );
                         return Ok(Sent {
                             next: offset,
+                            ahead: 0,
                             fault: None,
                         });
                     }
@@ -227,6 +241,7 @@ async fn send_one(
                     );
                     return Ok(Sent {
                         next: offset,
+                        ahead: 0,
                         fault: None,
                     });
                 }

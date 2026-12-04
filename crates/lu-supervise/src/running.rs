@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::process::{kill_process_group, Pid, Signal};
 use tokio::fs::File as AsyncFile;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
@@ -17,7 +17,6 @@ use tokio::task::JoinHandle;
 use crate::command::{build, open_log, CommandSpec};
 use crate::limits::Limits;
 use crate::output::{OutputChunk, OutputState, Stream, MAX_CHUNK};
-use crate::scope::{self, ScopeInfo};
 
 /// Output buffered between a pipe reader and a slow consumer. Small on purpose:
 /// it bounds memory, and the reader waits when it is full.
@@ -26,8 +25,36 @@ const CHANNEL_CAPACITY: usize = 16;
 /// How often an adopted run checks whether the harness is still alive.
 const ADOPT_POLL: Duration = Duration::from_millis(100);
 
-/// How long a file reader may remain after its run ends before it is aborted.
+/// How long a pipe reader may remain after its run ends before it is aborted.
 const READER_DRAIN: Duration = Duration::from_millis(500);
+
+/// How long a log file tailer may make no progress after its run ends.
+const FILE_STALL: Duration = Duration::from_secs(30);
+
+/// Records a file-backed harness's exit status from a process that outlives its supervisor.
+/// Signals are caught, not ignored, so the harness still receives their default action.
+const RECORDER: &str = r#"trap : HUP INT TERM
+status=$1
+shift
+record() { printf '%s' "$1" >"$status.tmp" && mv -f "$status.tmp" "$status"; }
+command -v "$1" >/dev/null || { record "spawn-failed $1 was not found"; exit 127; }
+"$@"
+code=$?
+record "exited $code"
+exit "$code""#;
+
+fn recorded(spec: &CommandSpec) -> CommandSpec {
+    let Some(log) = &spec.log_file else {
+        return spec.clone();
+    };
+    let mut wrapped = spec.clone();
+    wrapped.program = PathBuf::from("/bin/sh");
+    wrapped.args = vec!["-c".into(), RECORDER.into(), "lu-harness".into()];
+    wrapped.args.push(status_path(log).into_os_string());
+    wrapped.args.push(spec.program.clone().into_os_string());
+    wrapped.args.extend(spec.args.iter().cloned());
+    wrapped
+}
 
 /// How a supervised process ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,20 +79,22 @@ pub enum Outcome {
 pub struct Supervisor;
 
 impl Supervisor {
-    /// Starts `spec` under `limits` in its own process group, and in a transient
-    /// scope when a systemd manager is reachable.
+    /// Starts `spec` under `limits` in its own process group.
     ///
     /// A spawn failure is not an error here: it is reported by the returned
     /// [`Running::wait`] as [`Outcome::SpawnFailed`]. When `spec` names a log
-    /// file, the child's final status is also written beside it so an adopted
-    /// run can report the same verdict.
+    /// file, the harness runs under `/bin/sh`, which writes its exit status beside
+    /// the log so an adopted run can report it; a signal death reads as `128 + n`.
     pub fn spawn(spec: CommandSpec, limits: Limits) -> Running {
         let stdin_bytes = spec.stdin.clone();
         let (stdout, stderr) = match open_log(&spec) {
             Ok(stdio) => stdio,
             Err(error) => return failed(error.to_string()),
         };
-        let mut command = build(&spec, stdout, stderr);
+        if let Some(log) = &spec.log_file {
+            let _ = std::fs::remove_file(status_path(log));
+        }
+        let mut command = build(&recorded(&spec), stdout, stderr);
         let (out_tx, out_rx) = mpsc::channel::<OutputChunk>(CHANNEL_CAPACITY);
         let control = Arc::new(Control::default());
 
@@ -75,11 +104,6 @@ impl Supervisor {
                 let pgid = pid
                     .and_then(|id| i32::try_from(id).ok())
                     .and_then(Pid::from_raw);
-                let scope = pgid.and_then(|pgid| {
-                    u32::try_from(pgid.as_raw_pid())
-                        .ok()
-                        .and_then(scope::attach)
-                });
                 let stdout = child.stdout.take();
                 let stderr = child.stderr.take();
                 let stdin = child.stdin.take();
@@ -112,7 +136,6 @@ impl Supervisor {
                             log_path,
                             status_file,
                             log_offset: Arc::clone(&log_offset),
-                            scope: scope.clone(),
                             done: Arc::clone(&done),
                         };
                         tokio::spawn(supervise(job));
@@ -123,9 +146,7 @@ impl Supervisor {
                             control,
                             pid: Some(pid),
                             pgid: Some(pgid),
-                            scope,
                             log_file: spec.log_file,
-                            log_offset,
                             finished: false,
                             detached: false,
                         }
@@ -142,9 +163,7 @@ impl Supervisor {
                             control,
                             pid: None,
                             pgid: None,
-                            scope: None,
                             log_file: None,
-                            log_offset: Arc::new(AtomicU64::new(0)),
                             finished: false,
                             detached: false,
                         }
@@ -159,23 +178,21 @@ impl Supervisor {
     ///
     /// The caller must first prove that the job's epoch is still current and that `identity`,
     /// from [`process_identity`], names the recorded harness. The
-    /// adopted handle tails `log_file` from `offset`, watches `pid` and `pgid`,
-    /// and reuses `scope` for validation and stopping. Its final status comes
-    /// from the sidecar written by the earlier supervisor.
+    /// adopted handle tails `log_file` from the start, so the caller can resume an
+    /// upload exactly, and watches `pid` and `pgid`. Its final status comes from the
+    /// sidecar the harness recorder writes.
     pub fn adopt(
         pid: u32,
         pgid: u32,
         identity: String,
         log_file: PathBuf,
-        offset: u64,
-        scope: Option<ScopeInfo>,
         limits: Limits,
     ) -> Running {
         let (out_tx, out_rx) = mpsc::channel::<OutputChunk>(CHANNEL_CAPACITY);
         let control = Arc::new(Control::default());
         let (trip_tx, trip_rx) = mpsc::unbounded_channel();
         let (outcome_tx, outcome_rx) = oneshot::channel();
-        let log_offset = Arc::new(AtomicU64::new(offset));
+        let log_offset = Arc::new(AtomicU64::new(0));
         let done = Arc::new(AtomicBool::new(false));
         let max_output_bytes = limits.max_output_bytes;
         let task = Adopted {
@@ -184,17 +201,15 @@ impl Supervisor {
             identity,
             status_file: status_path(&log_file),
             log_file: log_file.clone(),
-            offset,
             limits,
             control: Arc::clone(&control),
-            state: Arc::new(OutputState::with_offset(max_output_bytes, offset)),
+            state: Arc::new(OutputState::new(max_output_bytes)),
             out_tx,
             trip_tx,
             trip_rx,
             outcome_tx,
-            log_offset: Arc::clone(&log_offset),
-            scope: scope.clone(),
-            done: Arc::clone(&done),
+            log_offset,
+            done,
         };
         tokio::spawn(watch_adopted(task));
         Running {
@@ -204,9 +219,7 @@ impl Supervisor {
             control,
             pid: Some(pid),
             pgid: u32_to_pid(pgid),
-            scope,
             log_file: Some(log_file),
-            log_offset,
             finished: false,
             detached: false,
         }
@@ -222,9 +235,7 @@ fn failed(message: String) -> Running {
         control: Arc::new(Control::default()),
         pid: None,
         pgid: None,
-        scope: None,
         log_file: None,
-        log_offset: Arc::new(AtomicU64::new(0)),
         finished: false,
         detached: false,
     }
@@ -242,9 +253,7 @@ pub struct Running {
     control: Arc<Control>,
     pid: Option<u32>,
     pgid: Option<Pid>,
-    scope: Option<ScopeInfo>,
     log_file: Option<PathBuf>,
-    log_offset: Arc<AtomicU64>,
     finished: bool,
     detached: bool,
 }
@@ -272,27 +281,14 @@ impl Running {
             .and_then(|pgid| u32::try_from(pgid.as_raw_pid()).ok())
     }
 
-    /// The transient scope, when one was attached.
-    pub fn scope(&self) -> Option<&ScopeInfo> {
-        self.scope.as_ref()
-    }
-
     /// The file-backed output path, when this run can be re-adopted.
     pub fn log_file(&self) -> Option<&Path> {
         self.log_file.as_deref()
     }
 
-    /// How many bytes the supervisor has tailed from the log file.
-    pub fn log_offset(&self) -> u64 {
-        self.log_offset.load(Ordering::Relaxed)
-    }
-
-    /// Asks the supervisor to end the scope and process group: terminate signal,
+    /// Asks the supervisor to end the process group: terminate signal,
     /// grace period, then forced-stop signal.
     pub fn stop(&self) {
-        if let Some(scope) = &self.scope {
-            scope::stop(scope);
-        }
         if self.control.reaped.load(Ordering::SeqCst) {
             return;
         }
@@ -343,9 +339,6 @@ impl Drop for Running {
         if self.detached || self.finished || self.control.reaped.load(Ordering::SeqCst) {
             return;
         }
-        if let Some(scope) = &self.scope {
-            scope::stop(scope);
-        }
         if let Some(pgid) = self.pgid {
             let _ = kill_process_group(pgid, Signal::KILL);
         }
@@ -390,7 +383,6 @@ struct Job {
     log_path: Option<PathBuf>,
     status_file: Option<PathBuf>,
     log_offset: Arc<AtomicU64>,
-    scope: Option<ScopeInfo>,
     done: Arc<AtomicBool>,
 }
 
@@ -401,7 +393,6 @@ struct Adopted {
     identity: String,
     status_file: PathBuf,
     log_file: PathBuf,
-    offset: u64,
     limits: Limits,
     control: Arc<Control>,
     state: Arc<OutputState>,
@@ -410,7 +401,6 @@ struct Adopted {
     trip_rx: mpsc::UnboundedReceiver<Trip>,
     outcome_tx: oneshot::Sender<Outcome>,
     log_offset: Arc<AtomicU64>,
-    scope: Option<ScopeInfo>,
     done: Arc<AtomicBool>,
 }
 
@@ -444,11 +434,11 @@ async fn supervise(job: Job) {
         log_path,
         status_file,
         log_offset,
-        scope,
         done,
     } = job;
 
     let mut readers = Vec::new();
+    let mut tailer = None;
     if let (Some(mut pipe), Some(bytes)) = (stdin, stdin_bytes) {
         readers.push(tokio::spawn(async move {
             let _ = pipe.write_all(&bytes).await;
@@ -456,13 +446,12 @@ async fn supervise(job: Job) {
         }));
     }
     if let Some(path) = log_file {
-        readers.push(tokio::spawn(pump_file(
+        tailer = Some(tokio::spawn(pump_file(
             path,
-            0,
             out_tx.clone(),
             Arc::clone(&state),
             trip_tx.clone(),
-            log_offset,
+            Arc::clone(&log_offset),
             Arc::clone(&done),
         )));
     } else {
@@ -513,7 +502,10 @@ async fn supervise(job: Job) {
         Finish::Status(status) => {
             // The direct child is gone; end any descendant still in the group.
             let _ = kill_process_group(pgid, Signal::KILL);
-            let outcome = status_to_outcome(status);
+            let outcome = match status_file.as_deref().and_then(read_status) {
+                Some(failed @ Outcome::SpawnFailed(_)) => failed,
+                _ => status_to_outcome(status),
+            };
             // A short-lived harness can write a large file and exit before the tailer
             // reads the excess. The file is authoritative for the output cap.
             let outcome = if file_over_limit(log_path.as_deref(), limits.max_output_bytes) {
@@ -522,9 +514,6 @@ async fn supervise(job: Job) {
                 outcome
             };
             write_status(status_file.as_deref(), &outcome);
-            if let Some(scope) = &scope {
-                scope::stop(scope);
-            }
             // A group that is already empty and a recycled id is the one residual
             // window; it is accepted because there is no group state to prove emptiness.
             control.reaped.store(true, Ordering::SeqCst);
@@ -542,9 +531,6 @@ async fn supervise(job: Job) {
             // Descendants that ignored the terminate signal are ended now.
             let _ = kill_process_group(pgid, Signal::KILL);
             write_status(status_file.as_deref(), &reason);
-            if let Some(scope) = &scope {
-                scope::stop(scope);
-            }
             // A group that is already empty and a recycled id is the one residual
             // window; it is accepted because there is no group state to prove emptiness.
             control.reaped.store(true, Ordering::SeqCst);
@@ -553,7 +539,10 @@ async fn supervise(job: Job) {
         Finish::Gone => unreachable!("a spawned run cannot report Gone"),
     };
 
-    finish_readers(readers, done).await;
+    finish_readers(readers, Arc::clone(&done)).await;
+    if let Some(tailer) = tailer {
+        drain_tail(tailer, &log_offset, &done).await;
+    }
     if let Some(idle) = idle_task {
         idle.abort();
         let _ = idle.await;
@@ -568,7 +557,6 @@ async fn watch_adopted(task: Adopted) {
         identity,
         status_file,
         log_file,
-        offset,
         limits,
         control,
         state,
@@ -577,7 +565,6 @@ async fn watch_adopted(task: Adopted) {
         mut trip_rx,
         outcome_tx,
         log_offset,
-        scope,
         done,
     } = task;
     if pid == 0 || pgid == 0 || !is_running(pid, &identity) {
@@ -586,13 +573,12 @@ async fn watch_adopted(task: Adopted) {
         ));
         return;
     }
-    let reader = tokio::spawn(pump_file(
+    let tailer = tokio::spawn(pump_file(
         log_file.clone(),
-        offset,
         out_tx.clone(),
         Arc::clone(&state),
         trip_tx.clone(),
-        log_offset,
+        Arc::clone(&log_offset),
         Arc::clone(&done),
     ));
     drop(out_tx);
@@ -628,7 +614,10 @@ async fn watch_adopted(task: Adopted) {
     let outcome = match finish {
         Finish::Status(_) => unreachable!("an adopted run has no child status"),
         Finish::Gone => {
-            let outcome = read_status(&status_file).unwrap_or(Outcome::Exited(-1));
+            // Without a status the verdict is unknown, which is the node's failure, not the job's.
+            let outcome = read_status(&status_file).unwrap_or_else(|| {
+                Outcome::SpawnFailed("adopted harness left no exit status".to_owned())
+            });
             if file_over_limit(Some(&log_file), limits.max_output_bytes) {
                 Outcome::OutputLimit
             } else {
@@ -638,9 +627,6 @@ async fn watch_adopted(task: Adopted) {
         Finish::Reason(reason) => {
             if owns_group(pgid, &identity) {
                 signal_group(pgid, Signal::TERM);
-            }
-            if let Some(scope) = &scope {
-                scope::stop(scope);
             }
             wait_for_exit(pid, limits.grace).await;
             if owns_group(pgid, &identity) {
@@ -652,11 +638,8 @@ async fn watch_adopted(task: Adopted) {
     if owns_group(pgid, &identity) {
         signal_group(pgid, Signal::KILL);
     }
-    if let Some(scope) = &scope {
-        scope::stop(scope);
-    }
     control.reaped.store(true, Ordering::SeqCst);
-    finish_readers(vec![reader], done).await;
+    drain_tail(tailer, &log_offset, &done).await;
     if let Some(idle) = idle_task {
         idle.abort();
         let _ = idle.await;
@@ -708,10 +691,7 @@ fn is_running(pid: u32, identity: &str) -> bool {
 
 /// Stops a harness recorded in stale state, without adopting it.
 /// The process group is signalled only when `identity` shows it is still the recorded one.
-pub fn stop_orphan(pgid: u32, identity: Option<&str>, scope: Option<ScopeInfo>) {
-    if let Some(scope) = &scope {
-        scope::stop(scope);
-    }
+pub fn stop_orphan(pgid: u32, identity: Option<&str>) {
     if identity.is_some_and(|identity| owns_group(pgid, identity)) {
         signal_group(pgid, Signal::KILL);
     }
@@ -731,6 +711,21 @@ async fn finish_readers(readers: Vec<JoinHandle<()>>, done: Arc<AtomicBool>) {
             .is_err()
         {
             reader.abort();
+        }
+    }
+}
+
+/// Lets a tailer reach the end of a finished log, however slowly its consumer takes it.
+async fn drain_tail(mut tailer: JoinHandle<()>, offset: &AtomicU64, done: &AtomicBool) {
+    done.store(true, Ordering::SeqCst);
+    loop {
+        let before = offset.load(Ordering::Relaxed);
+        if tokio::time::timeout(FILE_STALL, &mut tailer).await.is_ok() {
+            return;
+        }
+        if offset.load(Ordering::Relaxed) == before {
+            tailer.abort();
+            return;
         }
     }
 }
@@ -778,7 +773,6 @@ async fn pump<R>(
 /// Tails a file, forwarding chunks and tracking how far it has read.
 async fn pump_file(
     path: PathBuf,
-    start: u64,
     tx: mpsc::Sender<OutputChunk>,
     state: Arc<OutputState>,
     trip: mpsc::UnboundedSender<Trip>,
@@ -788,14 +782,13 @@ async fn pump_file(
     let Ok(mut file) = AsyncFile::open(&path).await else {
         return;
     };
-    if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-        return;
-    }
     let mut buffer = vec![0u8; MAX_CHUNK];
     loop {
+        // Sampled before the read, so bytes written just ahead of the exit are not missed.
+        let finished = done.load(Ordering::SeqCst);
         let read = match file.read(&mut buffer).await {
             Ok(0) => {
-                if done.load(Ordering::SeqCst) {
+                if finished {
                     break;
                 }
                 tokio::time::sleep(ADOPT_POLL).await;
@@ -805,7 +798,7 @@ async fn pump_file(
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        let at = offset.fetch_add(read as u64, Ordering::Relaxed) + read as u64;
+        offset.fetch_add(read as u64, Ordering::Relaxed);
         if state.record(read) > state.limit {
             let _ = trip.send(Trip::OutputLimit);
             break;
@@ -820,7 +813,6 @@ async fn pump_file(
             stream: Stream::Stdout,
             bytes: bytes.to_vec(),
         };
-        let _ = at;
         if tx.send(chunk).await.is_err() {
             state.discarding.store(true, Ordering::Relaxed);
         }

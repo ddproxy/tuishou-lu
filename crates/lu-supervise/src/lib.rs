@@ -21,11 +21,9 @@ mod harness;
 mod limits;
 mod output;
 mod running;
-mod scope;
 
 pub use command::CommandSpec;
 pub use harness::{harness_command, HarnessCommandContext, InvalidArgument, CONTEXT_WARNING};
 pub use limits::Limits;
 pub use output::{OutputChunk, Stream};
 pub use running::{process_alive, process_identity, stop_orphan, Outcome, Running, Supervisor};
-pub use scope::{active as scope_active, main_pid as scope_main_pid, ScopeInfo};
