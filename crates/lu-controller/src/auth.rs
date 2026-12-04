@@ -49,6 +49,15 @@ impl AuthConfig {
         found
     }
 
+    /// True while the token still names an unexpired operator; revocation removes it from the map.
+    pub fn token_is_valid(&self, token: &str) -> bool {
+        self.operator_for_token(token).is_some_and(|name| {
+            self.profile(name)
+                .and_then(|p| p.expires_at)
+                .is_none_or(|expiry| unix_now() < expiry)
+        })
+    }
+
     /// Whether a named operator may set schedule constraints or reload calendars. Default deny:
     /// an operator absent from the map has no permission.
     pub fn can_schedule(&self, name: &str) -> bool {
