@@ -17,10 +17,11 @@ pub struct StoredEvent {
 pub struct EventSubscription {
     pub replay: Vec<Arc<StoredEvent>>,
     pub rx: broadcast::Receiver<Arc<StoredEvent>>,
-    _permit: SubscriberPermit,
+    /// Kept by the response stream so the slot lasts as long as the connection.
+    pub(crate) permit: SubscriberPermit,
 }
 
-struct SubscriberPermit {
+pub(crate) struct SubscriberPermit {
     count: Arc<AtomicUsize>,
 }
 
@@ -94,7 +95,7 @@ impl EventBus {
         Some(EventSubscription {
             replay,
             rx,
-            _permit: SubscriberPermit {
+            permit: SubscriberPermit {
                 count: Arc::clone(&self.subscribers),
             },
         })

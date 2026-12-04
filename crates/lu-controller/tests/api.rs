@@ -148,6 +148,20 @@ async fn start_server_with_read_budget(read_per_minute: usize) -> TestServer {
     .await
 }
 
+async fn start_server_with_events_subscribers(events_subscribers: usize) -> TestServer {
+    start_server_inner(
+        Vec::new(),
+        None,
+        Vec::new(),
+        None,
+        None,
+        Some(events_subscribers),
+        None,
+        None,
+    )
+    .await
+}
+
 async fn start_server_with_disk_limit(min_disk_free_pct: u8) -> TestServer {
     start_server_inner(
         Vec::new(),
@@ -5983,6 +5997,52 @@ async fn read_sse_chunk(addr: SocketAddr, req: &str, wait: Duration) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+async fn open_sse(addr: SocketAddr, req: &str, wait: Duration) -> (TcpStream, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                out.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&out).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+    }
+    (stream, String::from_utf8_lossy(&out).into_owned())
+}
+
+async fn read_sse_event(stream: &mut TcpStream, wait: Duration) -> String {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                out.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&out).contains("\n\n") {
+                    break;
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[tokio::test]
 async fn events_sse_requires_operator_and_streams_job_changes() {
     let srv = start_server().await;
@@ -6151,4 +6211,67 @@ async fn sync_filesystem_failure_returns_typed_repo_sync_error() {
     assert_eq!(v["kind"], "filesystem", "{r}");
 
     let _ = srv.shutdown.send(());
+}
+
+#[tokio::test]
+async fn events_sse_subscriber_cap_lasts_until_the_stream_closes() {
+    let srv = start_server_with_events_subscribers(1).await;
+    let addr = srv.addr;
+    let req = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {OP_TOKEN}\r\nConnection: close\r\n\r\n"
+    );
+
+    let (first, headers) = open_sse(addr, &req, Duration::from_secs(2)).await;
+    assert_eq!(status(&headers), 200, "{}", headers);
+    assert!(headers.contains("text/event-stream"), "{}", headers);
+    assert_eq!(srv.state.events.subscriber_count(), 1);
+
+    let over_cap = raw_request(addr, &req).await;
+    assert_eq!(status(&over_cap), 503, "{}", over_cap);
+
+    drop(first);
+    // A dropped client is noticed on the next write, so nudge the stream until the slot returns.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while srv.state.events.subscriber_count() != 0 && tokio::time::Instant::now() < deadline {
+        srv.state.events.publish("job", json!({"id": "probe"}));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(srv.state.events.subscriber_count(), 0);
+
+    let (third, headers) = open_sse(addr, &req, Duration::from_secs(2)).await;
+    assert_eq!(status(&headers), 200, "{}", headers);
+    drop(third);
+
+    srv.shutdown.send(()).ok();
+}
+
+#[tokio::test]
+async fn events_sse_stops_after_the_token_is_revoked() {
+    let srv = start_server().await;
+    let addr = srv.addr;
+    let req = format!(
+        "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {RESTRICTED_TOKEN}\r\nConnection: close\r\n\r\n"
+    );
+    let (mut stream, headers) = open_sse(addr, &req, Duration::from_secs(2)).await;
+    assert_eq!(status(&headers), 200, "{}", headers);
+
+    srv.state
+        .events
+        .publish("job", json!({"id": "before-revoke"}));
+    let before = read_sse_event(&mut stream, Duration::from_secs(2)).await;
+    assert!(before.contains("before-revoke"), "{}", before);
+
+    let revoke = format!(
+        "POST /v1/tokens/restricted/revoke HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {OP_TOKEN}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let revoked = raw_request(addr, &revoke).await;
+    assert_eq!(status(&revoked), 200, "{}", revoked);
+
+    srv.state
+        .events
+        .publish("job", json!({"id": "after-revoke"}));
+    let after = read_sse_event(&mut stream, Duration::from_secs(2)).await;
+    assert!(!after.contains("after-revoke"), "{}", after);
+
+    srv.shutdown.send(()).ok();
 }
