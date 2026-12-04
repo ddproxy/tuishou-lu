@@ -2161,7 +2161,11 @@ pub async fn sync_repo(
         }
         Ok(Err(e)) => {
             tracing::error!(repo = %log_name, error = %e, "repository sync failed");
-            with_version(ApiError::internal().into_response())
+            let response = match e.kind() {
+                crate::mirror::MirrorErrorKind::Internal => ApiError::internal(),
+                kind => ApiError::repo_sync_failed(kind.as_str(), e.public_message()),
+            };
+            with_version(response.into_response())
         }
         Err(_) => with_version(ApiError::internal().into_response()),
     }

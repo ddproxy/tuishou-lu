@@ -12,7 +12,8 @@ may be newer than its agents.** Neither order needs to be forced.
   are known are still validated strictly.
 - Controller-to-agent and controller-to-client messages (job specs, job and node views, the status
   document) only gain optional fields with defaults, so an older agent or client reads a newer
-  controller's answer.
+  controller's answer. Error responses may add new `error` codes and optional fields; clients
+  should handle an unrecognized code by its HTTP status.
 - A new field is optional. A field is never renamed, removed or given a different meaning in a
   release; an incompatible change needs a deprecation period of at least one release in which both
   forms are accepted. The 0.8.0 rename below is the deliberate exception that batches those

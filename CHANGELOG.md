@@ -57,6 +57,7 @@ versioning.
 - Breaking: MCP write tools use `requires` instead of `require`.
 - Breaking: job wire payloads spell `keep_on_failure` canonically; the old spelling still decodes.
 - MCP write tools accept the remaining `lu submit` spec fields and derive their schemas from one table.
+- Mirror sync failures return `503 repo_sync_failed` with a stable `kind` and a short message; genuine internal faults remain `500 internal`.
 
 ## [0.8.0]
 
