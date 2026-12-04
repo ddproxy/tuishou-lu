@@ -8,6 +8,7 @@ versioning.
 ### Fixed
 
 - `lu mcp` no longer loops forever when capping a large result leaves under 64 bytes for a string.
+- Exported diffs use `a/` and `b/` prefixes regardless of the node's `diff.mnemonicprefix` and `diff.noprefix` settings.
 
 ### Added
 

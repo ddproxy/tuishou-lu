@@ -814,3 +814,27 @@ fn patch_through_existing_symlink_ancestor_is_rejected() {
         "{msg}"
     );
 }
+
+#[test]
+fn exported_diffs_ignore_configured_prefixes() {
+    for key in ["diff.mnemonicprefix", "diff.noprefix"] {
+        let tmp = TestDir::new(&key.replace('.', "-"));
+        let repo = base_repo(&tmp, "one\n");
+        let work = tmp.0.join("work");
+        fs::create_dir(&work).unwrap();
+        let staging = Staging::new(&work).unwrap();
+        let producer = stage(&staging, &repo, "producer");
+        git2::Repository::open(producer.path())
+            .unwrap()
+            .config()
+            .unwrap()
+            .set_bool(key, true)
+            .unwrap();
+        let patch = String::from_utf8(export(&producer, "two\n")).unwrap();
+        assert!(
+            patch.starts_with("diff --git a/docs.md b/docs.md\n"),
+            "{key}"
+        );
+        assert!(patch.contains("\n--- a/docs.md\n+++ b/docs.md\n"), "{key}");
+    }
+}

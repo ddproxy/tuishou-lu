@@ -719,12 +719,7 @@ impl Staging {
             .map_err(|e| StageError::Git {
                 message: format!("failed to resolve HEAD tree: {e}"),
             })?;
-        let mut opts = git2::DiffOptions::new();
-        opts.include_untracked(true)
-            .recurse_untracked_dirs(true)
-            .show_untracked_content(true)
-            .show_binary(true)
-            .ignore_submodules(true);
+        let mut opts = worktree_diff_options();
         let diff = repo
             .diff_tree_to_workdir_with_index(Some(&head), Some(&mut opts))
             .map_err(|e| StageError::Git {
@@ -1919,15 +1914,24 @@ fn head_tree(repo: &git2::Repository) -> Result<git2::Tree<'_>, ApplyError> {
         .map_err(|e| ApplyError::Git(format!("failed to resolve HEAD tree: {e}")))
 }
 
-/// The checkout's current state as a tree, built without touching the real index.
-fn worktree_tree(repo: &git2::Repository) -> Result<git2::Tree<'_>, ApplyError> {
-    let base = head_tree(repo)?;
+/// Every difference between a commit and the checkout. The prefixes are explicit because libgit2
+/// otherwise follows `diff.mnemonicprefix` and `diff.noprefix`, and consumers expect `a/` and `b/`.
+fn worktree_diff_options() -> git2::DiffOptions {
     let mut opts = git2::DiffOptions::new();
     opts.include_untracked(true)
         .recurse_untracked_dirs(true)
         .show_untracked_content(true)
         .show_binary(true)
-        .ignore_submodules(true);
+        .ignore_submodules(true)
+        .old_prefix("a")
+        .new_prefix("b");
+    opts
+}
+
+/// The checkout's current state as a tree, built without touching the real index.
+fn worktree_tree(repo: &git2::Repository) -> Result<git2::Tree<'_>, ApplyError> {
+    let base = head_tree(repo)?;
+    let mut opts = worktree_diff_options();
     let diff = repo
         .diff_tree_to_workdir_with_index(Some(&base), Some(&mut opts))
         .map_err(|e| ApplyError::Git(format!("failed to compute working tree: {e}")))?;
@@ -2493,13 +2497,19 @@ mod tests {
         repo
     }
 
+    /// A fixture diff, shielded from the developer's own git settings.
+    fn git_diff(repo: &Path, path: &str) -> std::process::Output {
+        let mut cmd = Command::new("git");
+        cmd.args(["diff", "--no-color", "--binary", "HEAD", "--", path])
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        cmd.output().unwrap()
+    }
+
     fn patch_from(repo: &Path, content: &str) -> Vec<u8> {
         fs::write(repo.join("README.md"), content).unwrap();
-        let out = Command::new("git")
-            .args(["diff", "--no-color", "--binary", "HEAD", "--", "README.md"])
-            .current_dir(repo)
-            .output()
-            .unwrap();
+        let out = git_diff(repo, "README.md");
         assert!(out.status.success());
         fs::write(repo.join("README.md"), "test\n").unwrap();
         out.stdout
@@ -2508,11 +2518,7 @@ mod tests {
     fn binary_patch_from(repo: &Path) -> Vec<u8> {
         fs::write(repo.join("blob.bin"), vec![0u8; 4096]).unwrap();
         git(repo, &["add", "-N", "blob.bin"]);
-        let out = Command::new("git")
-            .args(["diff", "--no-color", "--binary", "HEAD", "--", "blob.bin"])
-            .current_dir(repo)
-            .output()
-            .unwrap();
+        let out = git_diff(repo, "blob.bin");
         assert!(out.status.success());
         // `git add -N` leaves an intent-to-add index entry; clear it so callers can
         // reuse the same fixture repository for staging.
