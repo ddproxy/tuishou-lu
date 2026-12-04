@@ -282,16 +282,11 @@ async fn path_is_passed_through() {
 #[tokio::test]
 async fn an_adopted_run_tails_the_file_and_reports_the_original_status() {
     let log = temp_path("adopt.log");
-    let pid_file = temp_path("adopt.pid");
     remove_if_present(&log);
-    remove_if_present(&pid_file);
     let _ = std::fs::remove_file(temp_path("adopt.status"));
 
-    let script = format!(
-        "echo $$ > {pid}; echo first; sleep 1; echo second; exit 0",
-        pid = pid_file.display()
-    );
-    let spec = sh(&script).log_file(&log);
+    let script = "echo first; sleep 1; echo second; exit 0";
+    let spec = sh(script).log_file(&log);
     let mut run = Supervisor::spawn(spec, limits());
     let mut output = run.output();
     let first = tokio::time::timeout(Duration::from_secs(5), output.recv())
@@ -299,20 +294,18 @@ async fn an_adopted_run_tails_the_file_and_reports_the_original_status() {
         .expect("first chunk")
         .expect("open channel");
     assert_eq!(first.bytes, b"first\n");
-    let offset = run.log_offset();
-    assert!(offset >= first.bytes.len() as u64);
-    let pid = wait_for_pid(&pid_file);
+    let pid = run.pid().expect("a started harness");
 
     run.detach();
     drop(run);
     drop(output);
 
     let identity = lu_supervise::process_identity(pid).expect("a live harness");
-    let mut adopted = Supervisor::adopt(pid, pid, identity, log, offset, None, limits());
+    let mut adopted = Supervisor::adopt(pid, pid, identity, log, limits());
     let tail = tokio::spawn(drain(adopted.output()));
     assert_eq!(adopted.wait().await, Outcome::Exited(0));
     let bytes = tail.await.unwrap();
-    assert_eq!(bytes, b"second\n");
+    assert_eq!(bytes, b"first\nsecond\n");
 }
 
 #[test]
@@ -332,10 +325,71 @@ fn stale_state_signals_only_the_process_it_recorded() {
         Some(format!("{boot}:1")),
         Some("other-boot:1".to_owned()),
     ] {
-        lu_supervise::stop_orphan(pid, stale.as_deref(), None);
+        lu_supervise::stop_orphan(pid, stale.as_deref());
         std::thread::sleep(Duration::from_millis(50));
         assert!(child.try_wait().expect("poll").is_none(), "{stale:?}");
     }
-    lu_supervise::stop_orphan(pid, Some(&identity), None);
+    lu_supervise::stop_orphan(pid, Some(&identity));
     assert!(!child.wait().expect("wait").success());
+}
+
+const ORPHAN_DIR: &str = "LU_TEST_ORPHAN_DIR";
+
+/// Runs only as the child of the restart test: starts a harness, then waits to be killed.
+#[tokio::test]
+async fn orphaning_supervisor_helper() {
+    let Some(dir) = std::env::var_os(ORPHAN_DIR).map(PathBuf::from) else {
+        return;
+    };
+    let script = format!(
+        "echo first; echo $PPID > {pid}.tmp; mv {pid}.tmp {pid}; while [ ! -e {go} ]; do sleep 0.05; done; echo second; exit 3",
+        pid = dir.join("pid").display(),
+        go = dir.join("go").display(),
+    );
+    let _run = Supervisor::spawn(sh(&script).log_file(dir.join("log")), limits());
+    tokio::time::sleep(Duration::from_secs(60)).await;
+}
+
+#[tokio::test]
+async fn a_harness_outlives_a_killed_supervisor_and_reports_its_exit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut first = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "orphaning_supervisor_helper"])
+        .env(ORPHAN_DIR, dir.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the first supervisor");
+    let pid = wait_for_pid(&dir.path().join("pid"));
+    first.kill().expect("kill the first supervisor");
+    first.wait().expect("reap");
+
+    let identity = lu_supervise::process_identity(pid).expect("the harness survived");
+    let mut adopted = Supervisor::adopt(pid, pid, identity, dir.path().join("log"), limits());
+    let tail = tokio::spawn(drain(adopted.output()));
+    std::fs::write(dir.path().join("go"), "").expect("release the harness");
+    assert_eq!(adopted.wait().await, Outcome::Exited(3));
+    assert_eq!(tail.await.expect("tail"), b"first\nsecond\n");
+}
+
+#[tokio::test]
+async fn a_slow_consumer_receives_the_whole_log_after_exit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec = sh("head -c 2000000 /dev/zero; echo end").log_file(dir.path().join("log"));
+    let mut run = Supervisor::spawn(spec, limits());
+    let mut output = run.output();
+    let mut received = Vec::new();
+    while let Some(chunk) = output.recv().await {
+        received.extend_from_slice(&chunk.bytes);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(run.wait().await, Outcome::Exited(0));
+    assert_eq!(received.len(), 2_000_004);
+}
+
+#[tokio::test]
+async fn a_missing_program_with_a_log_is_a_spawn_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec = CommandSpec::new("/nonexistent/harness").log_file(dir.path().join("log"));
+    let outcome = Supervisor::spawn(spec, limits()).wait().await;
+    assert!(matches!(outcome, Outcome::SpawnFailed(_)), "{outcome:?}");
 }

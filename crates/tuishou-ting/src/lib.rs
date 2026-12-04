@@ -18,7 +18,7 @@ pub mod scope;
 mod state;
 mod workspaces;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -41,14 +41,14 @@ use lu_staging::{
     ApplyError, ConflictPolicy, ExportedDiff, Source, StackPolicy, StageRequest, StagedDir, Staging,
 };
 use lu_supervise::{
-    harness_command, process_identity, scope_active, scope_main_pid, stop_orphan, CommandSpec,
-    HarnessCommandContext, Limits, Outcome as SuperviseOutcome, Running, Supervisor,
+    harness_command, process_identity, stop_orphan, CommandSpec, HarnessCommandContext, Limits,
+    Outcome as SuperviseOutcome, Running, Supervisor,
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use logs::{upload_loop, LogUpload, Tail};
-use state::{SavedRun, SavedScope, StateGuard, StateStore};
+use state::{SavedRun, StateGuard, StateStore};
 use workspaces::{FsDeleter, RealClock, Registry};
 
 /// Version reported as the node's `agent_version` and by the scoped MCP server.
@@ -521,23 +521,17 @@ impl Agent {
                 self.refuse_adoption(&saved, "invalid job id");
                 continue;
             };
-            let scope = saved.scope.as_ref().map(SavedScope::to_scope);
             let in_work_dir = saved.cwd.parent() == Some(self.work_dir.as_path())
                 && saved
                     .cwd
                     .file_name()
                     .is_some_and(|name| name == job_id.as_str());
             let staged = in_work_dir && saved.cwd.join(".git").join("lu-staged").is_file();
-            let in_scope = scope
-                .as_ref()
-                .map(|scope| scope_active(scope) && scope_main_pid(scope) == Some(saved.pid));
-            // A record without an identity is trusted only when its scope names the pid.
-            let identity = process_identity(saved.pid).filter(|now| match &saved.identity {
-                Some(recorded) => recorded == now,
-                None => in_scope == Some(true),
-            });
-            let current_process =
-                saved.pid != 0 && saved.pid == saved.pgid && in_scope.unwrap_or(true);
+            let identity = saved
+                .identity
+                .clone()
+                .filter(|recorded| process_identity(saved.pid).as_ref() == Some(recorded));
+            let current_process = saved.pid != 0 && saved.pid == saved.pgid;
             let Some(identity) = identity else {
                 self.refuse_adoption(&saved, "the recorded harness is gone or unproven");
                 continue;
@@ -581,8 +575,6 @@ impl Agent {
                 saved.pgid,
                 identity,
                 saved.log_file.clone(),
-                saved.offset,
-                scope,
                 Limits {
                     wall_timeout: remaining,
                     idle_output_timeout: saved.spec.idle_timeout_secs.map(Duration::from_secs),
@@ -598,11 +590,7 @@ impl Agent {
 
     fn refuse_adoption(&self, saved: &SavedRun, reason: &str) {
         warn!(job = %saved.job_id, "not adopting harness: {}", printable(reason));
-        stop_orphan(
-            saved.pgid,
-            saved.identity.as_deref(),
-            saved.scope.as_ref().map(SavedScope::to_scope),
-        );
+        stop_orphan(saved.pgid, saved.identity.as_deref());
         if let Some(job_id) = saved.job_id() {
             self.state.remove(&job_id);
         }
@@ -1424,11 +1412,9 @@ impl Agent {
             cwd: staged.path().to_path_buf(),
             task_file: task_file.clone(),
             log_file,
-            offset: 0,
             pid: running.pid().unwrap_or(0),
             pgid: running.process_group().unwrap_or(0),
             identity: running.pid().and_then(process_identity),
-            scope: running.scope().map(SavedScope::from_scope),
         };
         if let Err(error) = self.state.save(&saved) {
             warn!(
@@ -1468,7 +1454,6 @@ impl Agent {
             applied,
             stuck,
             running,
-            saved,
             state_guard,
             shutdown,
         )
@@ -1486,11 +1471,7 @@ impl Agent {
         F: Future<Output = ()> + Send,
     {
         let Some(job_id) = saved.job_id() else {
-            stop_orphan(
-                saved.pgid,
-                saved.identity.as_deref(),
-                saved.scope.as_ref().map(SavedScope::to_scope),
-            );
+            stop_orphan(saved.pgid, saved.identity.as_deref());
             return Ok(JobEnd::Finished);
         };
         let Some(profile) = self.harness_profiles.get(&saved.spec.harness).cloned() else {
@@ -1531,7 +1512,6 @@ impl Agent {
                 saved.applied_inputs.clone(),
                 stuck,
                 running,
-                saved,
                 state_guard,
                 shutdown.as_mut(),
             )
@@ -1556,7 +1536,6 @@ impl Agent {
         applied: Vec<AppliedInput>,
         stuck: Option<(StuckPolicy, u64)>,
         mut running: Running,
-        mut saved: SavedRun,
         _state_guard: StateGuard,
         mut shutdown: Pin<&mut F>,
     ) -> Result<JobEnd, AgentError>
@@ -1614,7 +1593,8 @@ impl Agent {
         ));
 
         let mut tail = Tail::new(SUMMARY_TAIL_BYTES);
-        let mut dropped = 0u64;
+        // Pieces waiting for the uploader. Output is read only once they are queued, so none is lost.
+        let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
         let mut end = JobEnd::Finished;
         let mut marker_line: Option<String> = None;
         let mut marker_deadline: Option<Instant> = None;
@@ -1690,13 +1670,14 @@ impl Agent {
                         }
                     }
                 }
-                chunk = output.recv() => {
+                Ok(permit) = log_tx.reserve(), if !pending.is_empty() => {
+                    if let Some(piece) = pending.pop_front() {
+                        permit.send(piece);
+                    }
+                }
+                chunk = output.recv(), if pending.is_empty() => {
                     match chunk {
                         Some(chunk) => {
-                            saved.offset = running.log_offset();
-                            if let Err(error) = self.state.save(&saved) {
-                                warn!(job = %job_id, error = %printable(&error.to_string()), "could not update harness state");
-                            }
                             if let Some(observation) = &observation {
                                 observation
                                     .lock()
@@ -1716,11 +1697,9 @@ impl Agent {
                                 }
                                 None => marker_deadline = None,
                             }
-                            for piece in logs::split_lossy(&chunk.bytes) {
-                                if log_tx.try_send(piece.into_bytes()).is_err() {
-                                    dropped = dropped.saturating_add(1);
-                                }
-                            }
+                            pending.extend(
+                                logs::split_lossy(&chunk.bytes).into_iter().map(String::into_bytes),
+                            );
                         }
                         None => break,
                     }
@@ -1773,6 +1752,11 @@ impl Agent {
 
         control.abort();
         let outcome = running.wait().await;
+        for piece in pending.drain(..) {
+            if log_tx.send(piece).await.is_err() {
+                break;
+            }
+        }
         drop(log_tx);
         let _ = stop_tx.send(());
         let uploaded = tokio::time::timeout(Duration::from_secs(5), uploader).await;
@@ -1825,9 +1809,6 @@ impl Agent {
                 UploadFault::Unauthorized => return Err(AgentError::Unauthorized),
                 UploadFault::Forbidden => return Err(AgentError::Forbidden),
             }
-        }
-        if dropped > 0 {
-            warn!(job = %job_id, chunks = dropped, "dropped log chunks because the upload queue was full");
         }
 
         if end == JobEnd::Provider {

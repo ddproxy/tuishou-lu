@@ -12,33 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lu_proto::{JobId, JobSpec};
-use lu_supervise::ScopeInfo;
 use serde::{Deserialize, Serialize};
 
 use crate::AppliedInput;
-
-/// The scope recorded for a harness, as local state only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SavedScope {
-    pub(crate) unit: String,
-    pub(crate) user: bool,
-}
-
-impl SavedScope {
-    pub(crate) fn from_scope(scope: &ScopeInfo) -> Self {
-        Self {
-            unit: scope.unit.clone(),
-            user: scope.user,
-        }
-    }
-
-    pub(crate) fn to_scope(&self) -> ScopeInfo {
-        ScopeInfo {
-            unit: self.unit.clone(),
-            user: self.user,
-        }
-    }
-}
 
 /// Everything needed to re-adopt a harness without a wire or store-schema change.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,13 +30,11 @@ pub(crate) struct SavedRun {
     pub(crate) cwd: PathBuf,
     pub(crate) task_file: PathBuf,
     pub(crate) log_file: PathBuf,
-    pub(crate) offset: u64,
     pub(crate) pid: u32,
     pub(crate) pgid: u32,
-    /// From `process_identity`; absent in records that cannot prove which process `pid` is.
+    /// From `process_identity`; a record without it is never adopted or signalled.
     #[serde(default)]
     pub(crate) identity: Option<String>,
-    pub(crate) scope: Option<SavedScope>,
 }
 
 impl SavedRun {
@@ -82,11 +56,14 @@ pub(crate) struct StateStore {
 
 impl StateStore {
     pub(crate) fn new(work_dir: &Path) -> Self {
+        // Named after the work directory, so agents with sibling work directories stay apart.
+        let mut name = work_dir.file_name().unwrap_or_default().to_os_string();
+        name.push(".harness-state");
         let root = work_dir
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(work_dir)
-            .join("harness-state");
+            .join(name);
         Self { root }
     }
 

@@ -1026,6 +1026,37 @@ async fn upload_loop_conflict_resumes_without_duplicate_or_skip() {
 }
 
 #[tokio::test]
+async fn a_replayed_log_uploads_only_what_the_controller_lacks() {
+    use super::logs::upload_loop;
+    use tokio::sync::{mpsc, oneshot};
+
+    let controller = Arc::new(FakeController::new());
+    // The controller already holds the first 120 bytes: all of two pieces and part of a third.
+    controller.push_append_log(Err(ApiError::Conflict { length: 120 }));
+    controller.push_append_log(Ok(()));
+    controller.push_append_log(Ok(()));
+    let (tx, rx) = mpsc::channel(10);
+    let (_stop_tx, stop_rx) = oneshot::channel();
+    let (fault_tx, _fault_rx) = mpsc::channel(1);
+    for byte in *b"abcd" {
+        tx.send(vec![byte; 50]).await.expect("queue a piece");
+    }
+    drop(tx);
+    upload_loop(controller.clone(), JobId::new(), 1, rx, stop_rx, fault_tx).await;
+
+    let sent: Vec<(u64, String)> = controller
+        .take_calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::AppendLog(chunk) => Some((chunk.seq, chunk.data)),
+            _ => None,
+        })
+        .skip(1)
+        .collect();
+    assert_eq!(sent, [(120, "c".repeat(30)), (150, "d".repeat(50))]);
+}
+
+#[tokio::test]
 async fn upload_loop_stale_epoch_returns_fault() {
     use super::logs::upload_loop;
 
