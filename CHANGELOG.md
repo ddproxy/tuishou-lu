@@ -53,7 +53,6 @@ versioning.
 ### Fixed
 
 - The harness log stays owned by the agent when `harness_uid` is set.
-- Ordinary output containing "validation error" is no longer a provider failure.
 - The event subscriber cap holds for the life of a stream, and a revoked token's stream ends.
 - Scheduled mirror refresh no longer delays controller maintenance.
 - Retrying a job with another job's idempotency key is refused.
@@ -63,7 +62,6 @@ versioning.
 - Breaking: workspace deletion refuses symlinked parent components instead of following them.
 - Scoped children no longer inherit an approved parent's `draft` flag.
 - Breaking: `lu retry --provider` or `--node` submits a new job; `--node` pins the agent's `node=NAME` label.
-- Provider 4xx validation errors matching profile `provider_markers` now fail as `provider`, not `execution`.
 - A provider marker followed by output idleness stops the process group and fails as `provider` at the job's idle timeout.
 - An empty diff against a change expectation is noted `suspect` rather than `no changes`.
 - Breaking: MCP write tools use `requires` instead of `require`.

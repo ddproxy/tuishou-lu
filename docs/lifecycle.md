@@ -193,7 +193,7 @@ marker. The operator commands, API routes and MCP access are in
 | Class | Meaning | Requeue rule |
 | --- | --- | --- |
 | `node` | Agent lost, lease expired, harness spawn failed, harness crashed at launch (a crash banner within 3 seconds and before any harness output), workspace prepare failed, an ordinary staging error, recognized harness or host infrastructure trouble, or a stuck job with the retry policy. | Requeue on a different node while `attempt < min(max_retries + 1, node_attempts)` (defaults 1 and 2; allowed 0–3 and 1–4); otherwise fail with `node`. |
-| `provider` | All keys unavailable, a model limit, a 429, a `provider 400 validation error` matched by a profile marker, or a provider-failure marker followed by harness silence or an idle timeout. | Requeue while `attempt <= 100`; `max_retries` is not consulted. At `attempt > 100` the job fails with `provider`. |
+| `provider` | All keys unavailable, a model limit, a 429, a profile marker matched on harness exit, or a provider-failure marker followed by harness silence or an idle timeout. | Requeue while `attempt <= 100`; `max_retries` is not consulted. At `attempt > 100` the job fails with `provider`. |
 | `execution` | Harness exited non-zero, timed out, produced no output, was stopped by the stuck cancel policy, or the task itself was invalid. Staging errors naming a missing ref, authentication failure or unknown repository are also `execution`. | Never requeue. |
 | `dependency` | A dependency finished `failed` or `cancelled` and the dependent's blocked-dependent TTL expired before a retry reattached it. | Never requeue. |
 | `conflict` | A dependency diff could not be applied to the dependent's base tree. | Never requeue. |

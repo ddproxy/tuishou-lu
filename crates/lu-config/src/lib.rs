@@ -1055,7 +1055,6 @@ fn builtin_opencode_profile() -> HarnessProfileConfig {
             "http 429".to_owned(),
             "429 too many requests".to_owned(),
             "rate limit".to_owned(),
-            "provider 400 validation error".to_owned(),
         ]),
         needs_input_markers: Some(Vec::new()),
     }
