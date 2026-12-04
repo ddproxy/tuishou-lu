@@ -434,3 +434,13 @@ async fn a_terminated_harness_keeps_its_grace_period_with_a_log() {
     // Some shells also report the signalled child on stderr.
     assert!(rest.await.expect("rest").ends_with(b"cleaned\n"));
 }
+
+#[tokio::test]
+async fn an_unrecorded_exit_status_is_not_success() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("log");
+    std::fs::create_dir(dir.path().join("log.status.tmp")).expect("block the status");
+    let mut run = Supervisor::spawn(sh("exit 1").log_file(&log), limits());
+    let outcome = run.wait().await;
+    assert!(matches!(outcome, Outcome::SpawnFailed(_)), "{outcome:?}");
+}

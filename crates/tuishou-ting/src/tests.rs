@@ -1117,6 +1117,58 @@ async fn adoption_waits_out_an_unreachable_controller() {
     assert!(log_text(&calls).contains("done"));
 }
 
+#[test]
+fn queued_log_pieces_are_joined_up_to_one_chunk() {
+    let mut pending = std::collections::VecDeque::new();
+    for _ in 0..100 {
+        super::logs::queue(&mut pending, vec![vec![b'x'; 1024]]);
+    }
+    let sizes: Vec<usize> = pending.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [64 * 1024, 36 * 1024]);
+}
+
+#[tokio::test]
+async fn a_harness_that_finishes_while_adoption_waits_is_completed() {
+    let f = fixture();
+    let job_id = JobId::new();
+    let mut spec = test_spec(&f.repo_dir.to_string_lossy());
+    spec.timeout_secs = 2;
+    let controller = assigned_controller(&job_id, spec);
+    let restarts = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&restarts);
+    let first = fast_agent(&f.work_dir, controller.clone(), sh("sleep 0.5; echo done"))
+        .with_restart_for_tests(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+    let (shutdown_tx, handle) = run_agent_with_shutdown(first);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while restarts.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the harness was never recorded");
+    let _ = shutdown_tx.send(());
+    handle.await.expect("join").expect("first agent failed");
+    for _ in 0..2 {
+        controller.push_renew(Err(ApiError::Server {
+            status: 503,
+            message: "starting".to_owned(),
+        }));
+    }
+
+    let calls = run_job(
+        &controller,
+        fast_agent(&f.work_dir, controller.clone(), sh("exit 9")),
+        job_finished(f.work_dir.join(job_id.as_str())),
+    )
+    .await;
+
+    let done = completions(&calls);
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0].outcome, Outcome::Done, "{done:?}");
+}
+
 #[tokio::test]
 async fn upload_loop_stale_epoch_returns_fault() {
     use super::logs::upload_loop;

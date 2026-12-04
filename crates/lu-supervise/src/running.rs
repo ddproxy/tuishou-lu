@@ -41,8 +41,18 @@ record() { printf '%s' "$1" >"$status.tmp" && command -p mv -f "$status.tmp" "$s
 command -v "$1" >/dev/null || { record "spawn-failed $1 was not found"; exit 127; }
 {
   trap : HUP INT TERM
-  command -p timeout --foreground -k 10 "$limit" "$@"
-  record "exited $?"
+  started=$(command -p date +%s)
+  if command -p timeout --foreground 1 true 2>/dev/null; then
+    command -p timeout --foreground -k 10 "$limit" "$@"
+  else
+    "$@"
+  fi
+  code=$?
+  ran=$(($(command -p date +%s) - started))
+  case $code in
+    124 | 137) [ "$ran" -ge "$limit" ] && record wall-timeout || record "exited $code" ;;
+    *) record "exited $code" ;;
+  esac
   # Ends whatever the harness left behind when no supervisor is there to do it.
   (command -p sleep 30; kill -s KILL 0) >/dev/null 2>&1 &
 } 2>&1 | { trap '' HUP INT TERM; command -p cat; }"#;
@@ -511,10 +521,10 @@ async fn supervise(job: Job) {
         Finish::Status(status) => {
             // The direct child is gone; end any descendant still in the group.
             let _ = kill_process_group(pgid, Signal::KILL);
-            let outcome = status_file
-                .as_deref()
-                .and_then(read_status)
-                .unwrap_or_else(|| status_to_outcome(status));
+            let outcome = match status_file.as_deref() {
+                Some(path) => read_status(path).unwrap_or_else(|| unrecorded(status)),
+                None => status_to_outcome(status),
+            };
             // A short-lived harness can write a large file and exit before the tailer
             // reads the excess. The file is authoritative for the output cap.
             let outcome = if file_over_limit(log_path.as_deref(), limits.max_output_bytes) {
@@ -912,6 +922,15 @@ fn write_status(path: Option<&Path>, outcome: &Outcome) {
     if std::fs::write(&temp, text.as_bytes()).is_ok() {
         let _ = std::fs::rename(&temp, path);
     }
+}
+
+/// A recorder that exits without saving a status has only the copier's exit code, never the
+/// harness's.
+fn unrecorded(status: std::io::Result<ExitStatus>) -> Outcome {
+    if status.as_ref().is_ok_and(|status| status.code().is_some()) {
+        return Outcome::SpawnFailed("the harness exit status was not recorded".to_owned());
+    }
+    status_to_outcome(status)
 }
 
 fn read_status(path: &Path) -> Option<Outcome> {

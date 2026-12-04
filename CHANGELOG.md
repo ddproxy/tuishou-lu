@@ -31,6 +31,8 @@ versioning.
 - A harness left with no agent is ended one minute past its wall timeout; stopping `ting.service` ends leftovers.
 - Harness state falls back to `<work_dir>/.harness-state` when the parent directory is not writable.
 - Log upload waits out controller errors, and a stopped job no longer waits on unread output.
+- A harness whose exit status could not be recorded fails as a node error instead of succeeding.
+- Queued log output is joined into full chunks, so a slow controller costs fewer requests.
 - Breaking: `ting.service` uses `KillMode=process`, and a logged harness runs under `/bin/sh`.
 - `[controller] mirror_refresh_interval` (default `"0"`) refreshes configured mirrors in the background.
 - `/v1/status` and `lu status` report per-repository `refreshed_at` and `refresh_error`.
