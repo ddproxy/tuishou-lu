@@ -221,7 +221,7 @@ A successful reply carries text and `structuredContent`:
 | `lu_submit_many` | `jobs[]` 1–12 with `name`, `repo`, `ref`, `task` and the same spec fields as `lu_submit`, plus `after_names` | Submit named jobs in order. |
 | `lu_submit_batch` | `path`, `key_prefix`; optional `repo`, `ref`, `defaults`, `chain`, `max_parallel`, `dry_run` | Submit one job per task in a directory or checklist on the MCP host; see [Batches](#batches). |
 | `lu_cancel` | `id` | Request cancellation. Destructive. |
-| `lu_retry` | `id`; optional spec fields as on `lu_submit` | Requeue a terminal job in place, keeping its id. |
+| `lu_retry` | `id`; optional spec fields as on `lu_submit` | Submit a new job from a terminal one; a job submitted as a draft is a draft again. |
 | `lu_drain`, `lu_undrain` | `node` | Stop or resume assigning jobs to a node. Destructive. |
 | `lu_uncordon` | `node`, `provider?` | Clear one or all cordons on a node. Destructive. |
 
