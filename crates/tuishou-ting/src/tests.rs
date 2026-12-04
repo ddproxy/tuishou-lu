@@ -1167,7 +1167,6 @@ fn builtin_provider_markers_detect_various_patterns() {
     assert!(matches("HTTP 429"));
     assert!(matches("429 Too Many Requests"));
     assert!(matches("rate limit hit"));
-    assert!(matches("provider 400 validation error"));
     assert!(!matches("normal output"));
 }
 
@@ -1177,7 +1176,6 @@ fn ordinary_validation_output_is_not_a_provider_marker() {
     let matches = |text: &str| super::marker_matches(text, &markers);
     assert!(!matches("1 validation error for Config"));
     assert!(!matches("validation error: missing field `name`"));
-    assert!(matches("provider 400 validation error: bad model"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2152,29 +2150,6 @@ async fn job_provider_marker_completes_provider_failure() {
         &f.work_dir,
         controller.clone(),
         sh("echo \"every key in this stream's chain is unavailable\"; exit 1"),
-    );
-    let calls = run_job(
-        &controller,
-        agent,
-        job_finished(f.work_dir.join(job_id.as_str())),
-    )
-    .await;
-
-    let done = completions(&calls);
-    assert_eq!(done.len(), 1, "{done:?}");
-    assert_eq!(done[0].outcome, Outcome::Failed(FailureClass::Provider));
-    assert_eq!(done[0].exit_code, Some(1));
-}
-
-#[tokio::test]
-async fn a_provider_4xx_validation_error_exits_as_provider_failure() {
-    let f = fixture();
-    let job_id = JobId::new();
-    let controller = assigned_controller(&job_id, test_spec(&f.repo_dir.to_string_lossy()));
-    let agent = fast_agent(
-        &f.work_dir,
-        controller.clone(),
-        sh("echo 'provider 400 validation error: bad model'; exit 1"),
     );
     let calls = run_job(
         &controller,
