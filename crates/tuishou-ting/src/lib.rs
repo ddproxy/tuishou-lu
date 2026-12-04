@@ -1627,8 +1627,7 @@ impl Agent {
         ));
 
         let mut tail = Tail::new(SUMMARY_TAIL_BYTES);
-        // Pieces waiting for the uploader. Output is never held back by the upload, and the
-        // harness output cap bounds what can pile up here.
+        // Reading output never waits on the upload; the output cap bounds this backlog.
         let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
         let mut decoder = logs::LossyStream::default();
         let mut end = JobEnd::Finished;

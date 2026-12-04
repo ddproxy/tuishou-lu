@@ -92,9 +92,8 @@ impl Supervisor {
     ///
     /// A spawn failure is not an error here: it is reported by the returned
     /// [`Running::wait`] as [`Outcome::SpawnFailed`]. When `spec` names a log
-    /// file, the harness runs under `/bin/sh`: its output reaches the log through a
-    /// pipe, so reopening `/dev/stderr` cannot truncate it, and its exit status is
-    /// written beside the log for an adopted run. A signal death reads as `128 + n`.
+    /// file, a `/bin/sh` recorder pipes output there (so `>/dev/stderr` cannot truncate it)
+    /// and saves the exit status for adoption, where a signal death reads as `128 + n`.
     pub fn spawn(spec: CommandSpec, limits: Limits) -> Running {
         let stdin_bytes = spec.stdin.clone();
         let (stdout, stderr) = match open_log(&spec) {
@@ -560,8 +559,8 @@ async fn supervise(job: Job) {
     let _ = outcome_tx.send(outcome);
 }
 
-/// Waits for the direct child. Under the recorder that is also waiting on anything holding the
-/// output pipe, so once the harness's status appears the stragglers get only a short drain.
+/// The recorder also waits on anything holding the output pipe, so stragglers get only a
+/// short drain once the harness's status appears.
 async fn wait_harness(
     child: &mut Child,
     status_file: Option<&Path>,
