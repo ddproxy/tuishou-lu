@@ -55,8 +55,8 @@ pub(crate) struct StateStore {
 }
 
 impl StateStore {
-    /// Opens the state beside the work directory, or hidden inside it when the parent is not
-    /// writable. Startup cleanup only removes staged job directories, so both survive it.
+    /// Falls back to a hidden directory inside the work directory when its parent is not
+    /// writable; startup cleanup leaves both alone.
     pub(crate) fn open(work_dir: &Path) -> io::Result<Self> {
         let beside = Self::new(work_dir);
         match beside.prepare() {

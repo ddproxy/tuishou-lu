@@ -65,8 +65,8 @@ pub fn split_lossy(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-/// Converts a byte stream to log pieces independently of how it was read, so a replay after a
-/// restart produces the same bytes as the first upload.
+/// Log pieces that do not depend on read boundaries, so a replay after a restart matches the
+/// first upload.
 #[derive(Debug, Default)]
 pub struct LossyStream {
     partial: Vec<u8>,
@@ -263,8 +263,8 @@ async fn send_one(
             }
             Err(error) => match fault_of(&error) {
                 Some(fault) => return Err(fault),
-                // Skipping a piece would leave a hole that a replay cannot line up with, so wait.
-                // The lease check ends the job if the controller stays away.
+                // A skipped piece would leave a hole no replay can line up with; the lease
+                // check ends the job if the controller stays away.
                 None if error.is_transient() => {
                     outages = outages.saturating_add(1);
                     if outages == 6 {
