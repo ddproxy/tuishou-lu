@@ -2215,6 +2215,43 @@ async fn retry_with_steering_clears_draft_and_replaces_node_pins() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_with_steering_keeps_draft_for_undispatched_job() {
+    let old = job_id();
+    let new = job_id();
+    let mut finished = finished_job(&old, "cancelled");
+    finished["attempt"] = json!(0);
+    finished["spec"]["draft"] = json!(true);
+    let created = job_json(&new, "draft");
+    let server = start(move |record| {
+        if record.method == "POST" {
+            Reply::json(&created)
+        } else {
+            Reply::json(&finished)
+        }
+    })
+    .await;
+    let dir = scratch("retry-steering-undispatched-draft");
+    let token = write_token(&dir, "operator.token", TOKEN);
+    let output = run_with_env(
+        &["retry", &old, "--provider", "peer-b"],
+        &env_for(&server, &token),
+        None,
+        &dir,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let records = server.records.lock().unwrap();
+    assert_eq!(records[1].path, "/v1/jobs");
+    let spec: Value = serde_json::from_slice(&records[1].body).unwrap();
+    assert_eq!(
+        spec["draft"],
+        json!(true),
+        "undispatched draft lost: {spec}"
+    );
+    drop(records);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retry_overrides_or_inherits_the_stuck_policy_and_interval() {
     let id = job_id();
     let mut finished = finished_job(&id, "failed");
