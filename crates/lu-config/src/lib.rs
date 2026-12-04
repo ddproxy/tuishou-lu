@@ -3575,7 +3575,7 @@ heartbeat_secs = 15
         for bad in ["nope", "999d"] {
             let (table, reason) = invalid(Config::parse(&with_interval(bad)).unwrap_err());
             assert_eq!(table, "[controller]");
-            assert!(reason.contains("mirror_refresh_interval"), "{reason}");
+            assert!(reason.contains("mirror_refresh_interval"));
         }
     }
 
