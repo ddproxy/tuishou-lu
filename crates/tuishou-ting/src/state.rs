@@ -57,6 +57,9 @@ pub(crate) struct SavedRun {
     pub(crate) offset: u64,
     pub(crate) pid: u32,
     pub(crate) pgid: u32,
+    /// From `process_identity`; absent in records that cannot prove which process `pid` is.
+    #[serde(default)]
+    pub(crate) identity: Option<String>,
     pub(crate) scope: Option<SavedScope>,
 }
 

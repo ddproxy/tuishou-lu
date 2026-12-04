@@ -41,7 +41,7 @@ use lu_staging::{
     ApplyError, ConflictPolicy, ExportedDiff, Source, StackPolicy, StageRequest, StagedDir, Staging,
 };
 use lu_supervise::{
-    harness_command, process_alive, scope_active, scope_main_pid, stop_orphan, CommandSpec,
+    harness_command, process_identity, scope_active, scope_main_pid, stop_orphan, CommandSpec,
     HarnessCommandContext, Limits, Outcome as SuperviseOutcome, Running, Supervisor,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -528,12 +528,20 @@ impl Agent {
                     .file_name()
                     .is_some_and(|name| name == job_id.as_str());
             let staged = in_work_dir && saved.cwd.join(".git").join("lu-staged").is_file();
-            let current_process = saved.pid != 0
-                && saved.pid == saved.pgid
-                && process_alive(saved.pid)
-                && scope.as_ref().is_none_or(|scope| {
-                    scope_active(scope) && scope_main_pid(scope) == Some(saved.pid)
-                });
+            let in_scope = scope
+                .as_ref()
+                .map(|scope| scope_active(scope) && scope_main_pid(scope) == Some(saved.pid));
+            // A record without an identity is trusted only when its scope names the pid.
+            let identity = process_identity(saved.pid).filter(|now| match &saved.identity {
+                Some(recorded) => recorded == now,
+                None => in_scope == Some(true),
+            });
+            let current_process =
+                saved.pid != 0 && saved.pid == saved.pgid && in_scope.unwrap_or(true);
+            let Some(identity) = identity else {
+                self.refuse_adoption(&saved, "the recorded harness is gone or unproven");
+                continue;
+            };
             if !staged
                 || !current_process
                 || !saved.task_file.exists()
@@ -571,6 +579,7 @@ impl Agent {
             let running = Supervisor::adopt(
                 saved.pid,
                 saved.pgid,
+                identity,
                 saved.log_file.clone(),
                 saved.offset,
                 scope,
@@ -589,7 +598,11 @@ impl Agent {
 
     fn refuse_adoption(&self, saved: &SavedRun, reason: &str) {
         warn!(job = %saved.job_id, "not adopting harness: {}", printable(reason));
-        stop_orphan(saved.pgid, saved.scope.as_ref().map(SavedScope::to_scope));
+        stop_orphan(
+            saved.pgid,
+            saved.identity.as_deref(),
+            saved.scope.as_ref().map(SavedScope::to_scope),
+        );
         if let Some(job_id) = saved.job_id() {
             self.state.remove(&job_id);
         }
@@ -1414,6 +1427,7 @@ impl Agent {
             offset: 0,
             pid: running.pid().unwrap_or(0),
             pgid: running.process_group().unwrap_or(0),
+            identity: running.pid().and_then(process_identity),
             scope: running.scope().map(SavedScope::from_scope),
         };
         if let Err(error) = self.state.save(&saved) {
@@ -1472,7 +1486,11 @@ impl Agent {
         F: Future<Output = ()> + Send,
     {
         let Some(job_id) = saved.job_id() else {
-            stop_orphan(saved.pgid, saved.scope.as_ref().map(SavedScope::to_scope));
+            stop_orphan(
+                saved.pgid,
+                saved.identity.as_deref(),
+                saved.scope.as_ref().map(SavedScope::to_scope),
+            );
             return Ok(JobEnd::Finished);
         };
         let Some(profile) = self.harness_profiles.get(&saved.spec.harness).cloned() else {
