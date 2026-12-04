@@ -42,7 +42,7 @@ command -v "$1" >/dev/null || { record "spawn-failed $1 was not found"; exit 127
 {
   trap : HUP INT TERM
   started=$(command -p date +%s)
-  if command -p timeout --foreground 1 true 2>/dev/null; then
+  if command -p timeout --foreground 30 true 2>/dev/null; then
     command -p timeout --foreground -k 10 "$limit" "$@"
   else
     "$@"
@@ -735,12 +735,12 @@ fn is_running(pid: u32, identity: &str) -> bool {
     process_identity(pid).is_some_and(|now| now == identity)
 }
 
-/// Stops a harness recorded in stale state, without adopting it.
 /// Whether the harness that logs to `log_file` has recorded how it ended.
 pub fn exit_recorded(log_file: &Path) -> bool {
     read_status(&status_path(log_file)).is_some()
 }
 
+/// Stops a harness recorded in stale state, without adopting it.
 /// The process group is signalled only when `identity` shows it is still the recorded one.
 pub fn stop_orphan(pgid: u32, identity: Option<&str>) {
     if identity.is_some_and(|identity| owns_group(pgid, identity)) {

@@ -1073,8 +1073,8 @@ async fn retry_inner(args: RetryArgs, config: &Path, json: bool) -> Result<ExitC
     spec.validate().map_err(|error| error.to_string())?;
 
     if new_job {
-        // Only jobs that were dispatched were approved; undispatched drafts stay drafts.
-        if view.attempt > 0 {
+        // Only a dispatched job is known to have been approved; attempts start at one, epochs at zero.
+        if view.epoch > 0 {
             spec.draft = false;
         }
         return submit_and_report(&client, &spec, json, args.wait).await;

@@ -573,8 +573,10 @@ impl Agent {
                 }
             }
             // The harness may have finished while the controller was being waited for.
+            // Identity is read first, so a harness exiting in between has its status seen.
+            let running = process_identity(saved.pid).as_ref() == Some(&identity);
             let finished = exit_recorded(&saved.log_file);
-            if !finished && process_identity(saved.pid).as_ref() != Some(&identity) {
+            if !finished && !running {
                 self.refuse_adoption(&saved, "the recorded harness is gone");
                 continue;
             }

@@ -2185,6 +2185,7 @@ async fn retry_with_steering_clears_draft_and_replaces_node_pins() {
     let old = job_id();
     let new = job_id();
     let mut finished = finished_job(&old, "failed");
+    finished["epoch"] = json!(1);
     finished["spec"]["draft"] = json!(true);
     finished["spec"]["requires"] = json!(["old-label", "node=node-a", "node=node-b"]);
     let created = job_json(&new, "queued");
@@ -2219,7 +2220,8 @@ async fn retry_with_steering_keeps_draft_for_undispatched_job() {
     let old = job_id();
     let new = job_id();
     let mut finished = finished_job(&old, "cancelled");
-    finished["attempt"] = json!(0);
+    finished["attempt"] = json!(1);
+    finished["epoch"] = json!(0);
     finished["spec"]["draft"] = json!(true);
     let created = job_json(&new, "draft");
     let server = start(move |record| {
