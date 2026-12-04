@@ -19,7 +19,7 @@ versioning.
 - `lu revoke-token` and `POST /v1/tokens/{name}/revoke` revoke a token by name; takes effect on the next request.
 - `GET /v1/events` streams job and node state changes over SSE with `Last-Event-ID` resume.
 - A resume from before a controller restart receives `resync`.
-- `lu retry --node` replaces earlier node pins, and a steered retry of an approved draft is queued.
+- `lu retry --node` replaces earlier node pins, and a steered retry of a draft is queued only if it had been dispatched.
 - Private local state records one harness so an agent restart can adopt it.
 - An adopted harness resumes log upload, heartbeats and completion under its original epoch.
 - A starting agent keeps the recorded harness and retries while the controller is unreachable.
