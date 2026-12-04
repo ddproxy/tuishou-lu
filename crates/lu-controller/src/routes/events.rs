@@ -16,6 +16,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{interval_at, Instant};
 
 const HEARTBEAT: Duration = Duration::from_secs(15);
+const RESYNC_GAP: &str = r#"{"reason":"gap"}"#;
 
 fn still_authorized(state: &AppState, token: &str) -> bool {
     state
@@ -40,19 +41,21 @@ pub async fn events(
             crate::error::ApiError::unavailable("too many event subscribers").into_response(),
         );
     };
-    let EventSubscription { replay, rx, permit } = sub;
+    let EventSubscription {
+        replay,
+        rx,
+        permit,
+        next_id,
+    } = sub;
 
     let mut replay_events: Vec<Result<Event, Infallible>> = Vec::new();
-    let gap = match (last, replay.first()) {
-        (Some(last), Some(first)) => first.id > last.saturating_add(1),
-        (Some(last), None) => state
-            .events
-            .oldest_id()
-            .is_some_and(|oldest| oldest > last.saturating_add(1)),
-        _ => false,
-    };
+    let gap = last.is_some_and(|last| {
+        let resumes_at = last.saturating_add(1);
+        // An id this run has not reached yet cannot be resumed from either.
+        last >= next_id || replay.first().map_or(next_id, |first| first.id) > resumes_at
+    });
     if gap {
-        replay_events.push(Ok(Event::default().event("resync").data("{}")));
+        replay_events.push(Ok(Event::default().event("resync").data(RESYNC_GAP)));
     }
     replay_events.extend(replay.into_iter().map(|e| {
         Ok(Event::default()
@@ -90,7 +93,7 @@ pub async fn events(
                         if !still_authorized(&state, &token) {
                             return None;
                         }
-                        let ev = Event::default().event("resync").data("{}");
+                        let ev = Event::default().event("resync").data(RESYNC_GAP);
                         Some((Ok::<_, Infallible>(ev), (rx, permit, state, token, heartbeat)))
                     }
                     Err(RecvError::Closed) => None,

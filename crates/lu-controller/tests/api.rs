@@ -6178,8 +6178,30 @@ async fn events_sse_resync_on_gap_and_node_events() {
     let gap = read_sse_chunk(addr, &gap_req, Duration::from_secs(2)).await;
     assert_eq!(status(&gap), 200, "{}", gap);
     assert!(gap.contains("event: resync"), "{}", gap);
+    assert!(gap.contains(r#"{"reason":"gap"}"#), "{}", gap);
 
     srv.shutdown.send(()).ok();
+}
+
+#[tokio::test]
+async fn events_sse_resyncs_when_last_event_id_is_from_another_run() {
+    // Older, with and without events published since, and one this run has not reached.
+    for (last, publish) in [(5, false), (5, true), (u64::MAX - 1, true)] {
+        let srv = start_server().await;
+        if publish {
+            srv.state
+                .events
+                .publish("job", json!({"id": "j-1", "state": "queued"}));
+        }
+        let req = format!(
+            "GET /v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {OP_TOKEN}\r\nLast-Event-ID: {last}\r\n\r\n"
+        );
+        let stream = read_sse_chunk(srv.addr, &req, Duration::from_secs(2)).await;
+        assert_eq!(status(&stream), 200, "{}", stream);
+        assert!(stream.contains("event: resync"), "{last} {}", stream);
+        assert!(stream.contains(r#"{"reason":"gap"}"#), "{}", stream);
+        srv.shutdown.send(()).ok();
+    }
 }
 
 #[tokio::test]

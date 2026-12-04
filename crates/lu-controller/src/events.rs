@@ -17,6 +17,8 @@ pub struct StoredEvent {
 pub struct EventSubscription {
     pub replay: Vec<Arc<StoredEvent>>,
     pub rx: broadcast::Receiver<Arc<StoredEvent>>,
+    /// The id the next publish will use, captured with the replay snapshot.
+    pub next_id: u64,
     /// Kept by the response stream so the slot lasts as long as the connection.
     pub(crate) permit: SubscriberPermit,
 }
@@ -44,7 +46,7 @@ impl EventBus {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
             ring: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(first_id()),
             tx,
             subscribers: Arc::new(AtomicUsize::new(0)),
             max_subscribers: max_subscribers.max(1),
@@ -84,17 +86,20 @@ impl EventBus {
             }
         }
         // Subscribing under the publish lock puts each event in the replay or the stream, not both.
-        let (rx, replay) = {
+        let (rx, replay, next_id) = {
             let ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
             let replay = match last_event_id {
                 Some(last) => ring.iter().filter(|e| e.id > last).cloned().collect(),
                 None => ring.iter().cloned().collect(),
             };
-            (self.tx.subscribe(), replay)
+            // Read under the same lock so the run's id range matches the replay snapshot.
+            let next_id = self.next_id.load(Ordering::SeqCst);
+            (self.tx.subscribe(), replay, next_id)
         };
         Some(EventSubscription {
             replay,
             rx,
+            next_id,
             permit: SubscriberPermit {
                 count: Arc::clone(&self.subscribers),
             },
@@ -104,11 +109,13 @@ impl EventBus {
     pub fn subscriber_count(&self) -> usize {
         self.subscribers.load(Ordering::SeqCst)
     }
+}
 
-    pub fn oldest_id(&self) -> Option<u64> {
-        let ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-        ring.front().map(|e| e.id)
-    }
+/// Starts each run above every id an earlier run issued, so a resume across a restart shows a gap.
+fn first_id() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |since| (since.as_millis() as u64).saturating_mul(1000))
 }
 
 pub fn parse_last_event_id(headers: &axum::http::HeaderMap) -> Option<u64> {
@@ -144,7 +151,8 @@ mod tests {
             while let Ok(event) = sub.rx.try_recv() {
                 seen.push(event.id);
             }
-            assert_eq!(seen, (1..=200).collect::<Vec<u64>>());
+            let first = sub.next_id.min(seen[0]);
+            assert_eq!(seen, (first..first + 200).collect::<Vec<u64>>());
         }
     }
 }

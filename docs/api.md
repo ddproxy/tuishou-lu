@@ -99,7 +99,7 @@ tool `lu_drafts` reads the draft inventory; job-scoped agent paths cannot see dr
 
 Each event has an `id` and a JSON `data` payload. `event: job` carries a job summary (`id`, `state`, `version`, `updated_at`, `created_at`, `attempt`, `node`, `failure_class`, `failure_reason`, `cancel_requested`). `event: node` carries a `NodeView`. If replay cannot continue from `Last-Event-ID` because the in-memory ring no longer holds that id, the controller sends `event: resync` with `{"reason":"gap"}` and continues with live events.
 
-The ring is bounded and in-memory; on restart or overflow, reconnect and rebuild state from the read routes. Concurrent subscribers are capped by `[controller] events_subscribers` (default `128`, max `1024`); excess connections get `503 unavailable`.
+The ring is bounded and in-memory; on restart or overflow, reconnect and rebuild state from the read routes. Ids increase across restarts but are not consecutive between runs. Concurrent subscribers are capped by `[controller] events_subscribers` (default `128`, max `1024`); excess connections get `503 unavailable`.
 
 Example:
 
