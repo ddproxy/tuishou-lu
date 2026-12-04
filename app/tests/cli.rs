@@ -2181,6 +2181,40 @@ async fn retry_with_steering_submits_a_new_job() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_with_steering_clears_draft_and_replaces_node_pins() {
+    let old = job_id();
+    let new = job_id();
+    let mut finished = finished_job(&old, "failed");
+    finished["spec"]["draft"] = json!(true);
+    finished["spec"]["requires"] = json!(["old-label", "node=node-a", "node=node-b"]);
+    let created = job_json(&new, "queued");
+    let server = start(move |record| {
+        if record.method == "POST" {
+            Reply::json(&created)
+        } else {
+            Reply::json(&finished)
+        }
+    })
+    .await;
+    let dir = scratch("retry-steering-draft");
+    let token = write_token(&dir, "operator.token", TOKEN);
+    let output = run_with_env(
+        &["retry", &old, "--provider", "peer-b", "--node", "node-c"],
+        &env_for(&server, &token),
+        None,
+        &dir,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let records = server.records.lock().unwrap();
+    assert_eq!(records[1].path, "/v1/jobs");
+    let spec: Value = serde_json::from_slice(&records[1].body).unwrap();
+    assert!(spec.get("draft").is_none(), "draft flag leaked: {spec}");
+    assert_eq!(spec["requires"], json!(["old-label", "node=node-c"]));
+    drop(records);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retry_overrides_or_inherits_the_stuck_policy_and_interval() {
     let id = job_id();
     let mut finished = finished_job(&id, "failed");

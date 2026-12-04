@@ -1029,10 +1029,9 @@ async fn retry_inner(args: RetryArgs, config: &Path, json: bool) -> Result<ExitC
         spec.requires.clear();
     }
     if let Some(node) = &args.node {
-        let label = format!("node={node}");
-        if !spec.requires.contains(&label) {
-            spec.requires.push(label);
-        }
+        // Replace earlier node pins so the new job can still be dispatched.
+        spec.requires.retain(|label| !label.starts_with("node="));
+        spec.requires.push(format!("node={node}"));
     }
     if !args.tolerate.is_empty() {
         spec.tolerates = args.tolerate;
@@ -1074,6 +1073,8 @@ async fn retry_inner(args: RetryArgs, config: &Path, json: bool) -> Result<ExitC
     spec.validate().map_err(|error| error.to_string())?;
 
     if new_job {
+        // An approved draft must not send its retry back to the draft queue.
+        spec.draft = false;
         return submit_and_report(&client, &spec, json, args.wait).await;
     }
 
