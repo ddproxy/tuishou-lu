@@ -51,19 +51,19 @@ impl EventBus {
     }
 
     pub fn publish(&self, event: &str, data: Value) -> u64 {
+        let data = data.to_string();
+        // One lock covers id, ring and broadcast, so both are observed in id order.
+        let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let stored = Arc::new(StoredEvent {
             id,
             event: event.to_owned(),
-            data: data.to_string(),
+            data,
         });
-        {
-            let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-            if ring.len() == RING_CAPACITY {
-                ring.pop_front();
-            }
-            ring.push_back(Arc::clone(&stored));
+        if ring.len() == RING_CAPACITY {
+            ring.pop_front();
         }
+        ring.push_back(Arc::clone(&stored));
         let _ = self.tx.send(stored);
         id
     }
@@ -82,13 +82,14 @@ impl EventBus {
                 break;
             }
         }
-        let rx = self.tx.subscribe();
-        let replay = {
+        // Subscribing under the publish lock puts each event in the replay or the stream, not both.
+        let (rx, replay) = {
             let ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-            match last_event_id {
+            let replay = match last_event_id {
                 Some(last) => ring.iter().filter(|e| e.id > last).cloned().collect(),
                 None => ring.iter().cloned().collect(),
-            }
+            };
+            (self.tx.subscribe(), replay)
         };
         Some(EventSubscription {
             replay,
@@ -114,4 +115,35 @@ pub fn parse_last_event_id(headers: &axum::http::HeaderMap) -> Option<u64> {
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_publishes_are_replayed_and_streamed_once_in_id_order() {
+        for _ in 0..50 {
+            let bus = Arc::new(EventBus::new(4));
+            let writers: Vec<_> = (0..4)
+                .map(|_| {
+                    let bus = Arc::clone(&bus);
+                    std::thread::spawn(move || {
+                        for _ in 0..50 {
+                            bus.publish("job", Value::Null);
+                        }
+                    })
+                })
+                .collect();
+            let mut sub = bus.subscribe(None).expect("a subscriber slot");
+            for writer in writers {
+                writer.join().expect("writer");
+            }
+            let mut seen: Vec<u64> = sub.replay.iter().map(|e| e.id).collect();
+            while let Ok(event) = sub.rx.try_recv() {
+                seen.push(event.id);
+            }
+            assert_eq!(seen, (1..=200).collect::<Vec<u64>>());
+        }
+    }
 }
