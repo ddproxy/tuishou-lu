@@ -157,13 +157,15 @@ impl Supervisor {
 
     /// Re-adopts a harness started by an earlier supervisor.
     ///
-    /// The caller must first prove that the job's epoch is still current. The
+    /// The caller must first prove that the job's epoch is still current and that `identity`,
+    /// from [`process_identity`], names the recorded harness. The
     /// adopted handle tails `log_file` from `offset`, watches `pid` and `pgid`,
     /// and reuses `scope` for validation and stopping. Its final status comes
     /// from the sidecar written by the earlier supervisor.
     pub fn adopt(
         pid: u32,
         pgid: u32,
+        identity: String,
         log_file: PathBuf,
         offset: u64,
         scope: Option<ScopeInfo>,
@@ -179,6 +181,7 @@ impl Supervisor {
         let task = Adopted {
             pid,
             pgid,
+            identity,
             status_file: status_path(&log_file),
             log_file: log_file.clone(),
             offset,
@@ -395,6 +398,7 @@ struct Job {
 struct Adopted {
     pid: u32,
     pgid: u32,
+    identity: String,
     status_file: PathBuf,
     log_file: PathBuf,
     offset: u64,
@@ -561,6 +565,7 @@ async fn watch_adopted(task: Adopted) {
     let Adopted {
         pid,
         pgid,
+        identity,
         status_file,
         log_file,
         offset,
@@ -575,7 +580,7 @@ async fn watch_adopted(task: Adopted) {
         scope,
         done,
     } = task;
-    if pid == 0 || pgid == 0 || !process_alive(pid) {
+    if pid == 0 || pgid == 0 || !is_running(pid, &identity) {
         let _ = outcome_tx.send(Outcome::SpawnFailed(
             "adopted harness has no live process".to_owned(),
         ));
@@ -613,7 +618,7 @@ async fn watch_adopted(task: Adopted) {
                 None => Outcome::Stopped,
             }),
             _ = poll.tick() => {
-                if status_file.exists() || !process_alive(pid) {
+                if status_file.exists() || !is_running(pid, &identity) {
                     break Finish::Gone;
                 }
             }
@@ -631,21 +636,21 @@ async fn watch_adopted(task: Adopted) {
             }
         }
         Finish::Reason(reason) => {
-            if let Some(pid) = u32_to_pid(pgid) {
-                let _ = kill_process_group(pid, Signal::TERM);
+            if owns_group(pgid, &identity) {
+                signal_group(pgid, Signal::TERM);
             }
             if let Some(scope) = &scope {
                 scope::stop(scope);
             }
             wait_for_exit(pid, limits.grace).await;
-            if let Some(pid) = u32_to_pid(pgid) {
-                let _ = kill_process_group(pid, Signal::KILL);
+            if owns_group(pgid, &identity) {
+                signal_group(pgid, Signal::KILL);
             }
             reason
         }
     };
-    if let Some(pid) = u32_to_pid(pgid) {
-        let _ = kill_process_group(pid, Signal::KILL);
+    if owns_group(pgid, &identity) {
+        signal_group(pgid, Signal::KILL);
     }
     if let Some(scope) = &scope {
         scope::stop(scope);
@@ -672,13 +677,49 @@ pub fn process_alive(pid: u32) -> bool {
     pid != 0 && Path::new("/proc").join(pid.to_string()).exists()
 }
 
+/// Tells a process apart from a later one given the same pid, including after a reboot.
+pub fn process_identity(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name may hold spaces; the start time is the 20th field after it.
+    let (_, fields) = stat.rsplit_once(')')?;
+    let started = fields.split_whitespace().nth(19)?;
+    Some(format!("{}:{started}", boot_id()?))
+}
+
+fn boot_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_owned())
+}
+
+/// Whether signalling `pgid` still reaches the group led by the identified process. A pid is not
+/// reused while its group has members, so a missing leader in the same boot still qualifies.
+fn owns_group(pgid: u32, identity: &str) -> bool {
+    let same_boot = boot_id().is_some_and(|boot| {
+        identity
+            .split_once(':')
+            .is_some_and(|(recorded, _)| recorded == boot)
+    });
+    same_boot && process_identity(pgid).is_none_or(|now| now == identity)
+}
+
+fn is_running(pid: u32, identity: &str) -> bool {
+    process_identity(pid).is_some_and(|now| now == identity)
+}
+
 /// Stops a harness recorded in stale state, without adopting it.
-pub fn stop_orphan(pgid: u32, scope: Option<ScopeInfo>) {
+/// The process group is signalled only when `identity` shows it is still the recorded one.
+pub fn stop_orphan(pgid: u32, identity: Option<&str>, scope: Option<ScopeInfo>) {
     if let Some(scope) = &scope {
         scope::stop(scope);
     }
+    if identity.is_some_and(|identity| owns_group(pgid, identity)) {
+        signal_group(pgid, Signal::KILL);
+    }
+}
+
+fn signal_group(pgid: u32, signal: Signal) {
     if let Some(pgid) = u32_to_pid(pgid) {
-        let _ = kill_process_group(pgid, Signal::KILL);
+        let _ = kill_process_group(pgid, signal);
     }
 }
 

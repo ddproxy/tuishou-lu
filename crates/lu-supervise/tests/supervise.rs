@@ -307,9 +307,35 @@ async fn an_adopted_run_tails_the_file_and_reports_the_original_status() {
     drop(run);
     drop(output);
 
-    let mut adopted = Supervisor::adopt(pid, pid, log, offset, None, limits());
+    let identity = lu_supervise::process_identity(pid).expect("a live harness");
+    let mut adopted = Supervisor::adopt(pid, pid, identity, log, offset, None, limits());
     let tail = tokio::spawn(drain(adopted.output()));
     assert_eq!(adopted.wait().await, Outcome::Exited(0));
     let bytes = tail.await.unwrap();
     assert_eq!(bytes, b"second\n");
+}
+
+#[test]
+fn stale_state_signals_only_the_process_it_recorded() {
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id();
+    let identity = lu_supervise::process_identity(pid).expect("a live child");
+    let boot = identity.split(':').next().expect("a boot id");
+
+    for stale in [
+        None,
+        Some(format!("{boot}:1")),
+        Some("other-boot:1".to_owned()),
+    ] {
+        lu_supervise::stop_orphan(pid, stale.as_deref(), None);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(child.try_wait().expect("poll").is_none(), "{stale:?}");
+    }
+    lu_supervise::stop_orphan(pid, Some(&identity), None);
+    assert!(!child.wait().expect("wait").success());
 }
