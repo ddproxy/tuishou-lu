@@ -22,6 +22,8 @@ TimeoutStopSec=40s
 # Only the agent is signalled, so a harness survives an agent crash and is adopted on restart.
 # A clean stop still ends the running harness: the agent does that itself.
 KillMode=process
+# A requested stop also ends anything that left the harness process group. A crash leaves it alone.
+ExecStopPost=-/bin/sh -c 'case "$$SERVICE_RESULT" in success|timeout) ;; *) exit 0 ;; esac; g=$$(sed -n "s/^0:://p" /proc/self/cgroup); for p in $$(cat "/sys/fs/cgroup$$g/cgroup.procs"); do [ "$$p" = "$$$$" ] || kill -KILL "$$p" 2>/dev/null; done'
 StateDirectory=ting
 StateDirectoryMode=0750
 UMask=0077

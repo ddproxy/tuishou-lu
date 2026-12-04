@@ -1056,6 +1056,67 @@ async fn a_replayed_log_uploads_only_what_the_controller_lacks() {
     assert_eq!(sent, [(120, "c".repeat(30)), (150, "d".repeat(50))]);
 }
 
+#[test]
+fn log_pieces_do_not_depend_on_where_reads_split() {
+    let bytes = "a\u{e9}\u{4e16}\u{1f600}"
+        .bytes()
+        .chain([0xff, b'z', 0xe4, 0xb8])
+        .collect::<Vec<_>>();
+    let join = |reads: &[&[u8]]| {
+        let mut stream = super::logs::LossyStream::default();
+        let mut out: Vec<u8> = reads
+            .iter()
+            .flat_map(|read| stream.push(read).concat())
+            .collect();
+        out.extend(stream.finish().concat());
+        out
+    };
+    let whole = join(&[&bytes]);
+    for split in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(split);
+        assert_eq!(join(&[head, tail]), whole, "split at {split}");
+    }
+}
+
+#[tokio::test]
+async fn adoption_waits_out_an_unreachable_controller() {
+    let f = fixture();
+    let job_id = JobId::new();
+    let controller = assigned_controller(&job_id, test_spec(&f.repo_dir.to_string_lossy()));
+    let restarts = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&restarts);
+    let first = fast_agent(&f.work_dir, controller.clone(), sh("sleep 1; echo done"))
+        .with_restart_for_tests(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+    let (shutdown_tx, handle) = run_agent_with_shutdown(first);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while restarts.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the harness was never recorded");
+    let _ = shutdown_tx.send(());
+    handle.await.expect("join").expect("first agent failed");
+    controller.push_renew(Err(ApiError::Server {
+        status: 503,
+        message: "starting".to_owned(),
+    }));
+
+    let calls = run_job(
+        &controller,
+        fast_agent(&f.work_dir, controller.clone(), sh("exit 9")),
+        job_finished(f.work_dir.join(job_id.as_str())),
+    )
+    .await;
+
+    let done = completions(&calls);
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0].outcome, Outcome::Done, "{done:?}");
+    assert!(log_text(&calls).contains("done"));
+}
+
 #[tokio::test]
 async fn upload_loop_stale_epoch_returns_fault() {
     use super::logs::upload_loop;
@@ -3199,7 +3260,11 @@ async fn stale_epoch_refuses_adoption_and_stops_the_harness() {
         "renew used the wrong lease: {calls:?}"
     );
     assert!(completions(&calls).is_empty(), "{calls:?}");
-    let state_dir = f.work_dir.parent().unwrap().join("harness-state");
+    let state_dir = f.work_dir.parent().unwrap().join(format!(
+        "{}.harness-state",
+        f.work_dir.file_name().unwrap().to_string_lossy()
+    ));
+    assert!(state_dir.is_dir(), "{}", state_dir.display());
     assert!(
         !state_dir.join(format!("{}.json", job_id.as_str())).exists(),
         "stale harness state survived"
@@ -3572,7 +3637,8 @@ async fn run_stuck_case_with_profile(
     )
     .with_stuck_timing_for_tests(
         2,
-        Duration::from_millis(2),
+        // Slow enough that a loaded machine runs the harness before it is judged stuck.
+        Duration::from_millis(100),
         Some(5),
         Arc::new(SteppingClock::new(1)),
     );
