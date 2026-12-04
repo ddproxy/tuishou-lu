@@ -176,6 +176,7 @@ pub fn run_all<S: Store>(make: impl Fn() -> S) {
     blocked_dependents_are_reported_and_expire(&make());
     staged_commit_is_recorded_for_active_jobs(&make());
     cancel_with_dependents_keeps_or_cascades(&make());
+    retry_cannot_take_another_jobs_key(&make());
     retry_with_dependents_requeues_in_place(&make());
     collect_size_is_checked_at_submit(&make());
     job_counts(&make());
@@ -845,6 +846,25 @@ fn cancel_with_dependents_keeps_or_cascades<S: Store>(s: &S) {
         assert_eq!(rec.blocked_reason, None);
         assert_eq!(rec.blocked_since, None);
     }
+}
+
+fn retry_cannot_take_another_jobs_key<S: Store>(s: &S) {
+    let owner_spec = spec("https://x/key-owner.git", Some("owned-key"));
+    let (owner, _) = s.create_job(&owner_spec, now(1, 1)).unwrap();
+    let other_spec = spec("https://x/key-other.git", Some("other-key"));
+    let (other, _) = s.create_job(&other_spec, now(2, 2)).unwrap();
+    finish_failed(s, &owner.id, "key-node", 10, 10);
+    finish_failed(s, &other.id, "key-node", 20, 20);
+
+    let mut taking = other_spec.clone();
+    taking.idempotency_key = Some("owned-key".to_owned());
+    assert_eq!(
+        s.retry_with_dependents(&other.id, &taking, false, now(30, 30), None),
+        Err(StoreError::Conflict { length: None })
+    );
+    assert_eq!(s.get_job(&other.id).unwrap().state, JobState::Failed);
+    let (again, created) = s.create_job(&owner_spec, now(31, 31)).unwrap();
+    assert_eq!((again.id, created), (owner.id, false));
 }
 
 fn retry_with_dependents_requeues_in_place<S: Store>(s: &S) {
