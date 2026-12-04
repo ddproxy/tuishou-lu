@@ -5,6 +5,10 @@ versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- `lu mcp` no longer loops forever when capping a large result leaves under 64 bytes for a string.
+
 ### Added
 
 - `[agent.harness_profiles]` names validated command profiles; a job's `harness` selects one.
