@@ -804,20 +804,24 @@ fn cancel_blocked_dependents_tx(
     Ok(())
 }
 
-/// Points an idempotency key at the newest job for it. A retry deliberately overwrites the old
-/// mapping so submitting the same key again does not resurrect the finished job.
+/// Points a retried job's idempotency key at its new spec. A key another job owns is a conflict.
 fn put_idempotency(
     tx: &rusqlite::Transaction<'_>,
     spec: &JobSpec,
     job_id: &JobId,
 ) -> Result<(), StoreError> {
     if let Some(key) = &spec.idempotency_key {
-        tx.execute(
-            "INSERT INTO idempotency(key,spec_hash,job_id) VALUES (?1,?2,?3)
-             ON CONFLICT(key) DO UPDATE SET spec_hash=excluded.spec_hash, job_id=excluded.job_id",
-            params![key, spec.canonical_json(), job_id.as_str()],
-        )
-        .map_err(internal)?;
+        let written = tx
+            .execute(
+                "INSERT INTO idempotency(key,spec_hash,job_id) VALUES (?1,?2,?3)
+                 ON CONFLICT(key) DO UPDATE SET spec_hash=excluded.spec_hash
+                 WHERE idempotency.job_id=excluded.job_id",
+                params![key, spec.canonical_json(), job_id.as_str()],
+            )
+            .map_err(internal)?;
+        if written == 0 {
+            return Err(StoreError::Conflict { length: None });
+        }
     }
     Ok(())
 }

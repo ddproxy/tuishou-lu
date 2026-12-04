@@ -47,6 +47,7 @@ versioning.
 
 ### Fixed
 
+- Retrying a job with another job's idempotency key is refused.
 - Event ids are published in order, and a new subscriber receives each event once.
 - An agent adopts or signals a recorded harness only when its process identity matches.
 - Breaking: a signed pull request without an identifiable head repository is refused as a fork.
