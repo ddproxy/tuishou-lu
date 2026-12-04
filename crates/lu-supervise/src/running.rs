@@ -567,7 +567,7 @@ async fn watch_adopted(task: Adopted) {
         log_offset,
         done,
     } = task;
-    if pid == 0 || pgid == 0 || !is_running(pid, &identity) {
+    if pid == 0 || pgid == 0 || !(is_running(pid, &identity) || status_file.exists()) {
         let _ = outcome_tx.send(Outcome::SpawnFailed(
             "adopted harness has no live process".to_owned(),
         ));
@@ -690,6 +690,11 @@ fn is_running(pid: u32, identity: &str) -> bool {
 }
 
 /// Stops a harness recorded in stale state, without adopting it.
+/// Whether the harness that logs to `log_file` has recorded how it ended.
+pub fn exit_recorded(log_file: &Path) -> bool {
+    read_status(&status_path(log_file)).is_some()
+}
+
 /// The process group is signalled only when `identity` shows it is still the recorded one.
 pub fn stop_orphan(pgid: u32, identity: Option<&str>) {
     if identity.is_some_and(|identity| owns_group(pgid, identity)) {

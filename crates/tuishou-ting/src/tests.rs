@@ -3100,6 +3100,50 @@ async fn restarted_agent_resumes_the_running_harness_and_completes_the_job() {
 }
 
 #[tokio::test]
+async fn a_harness_that_finished_while_the_agent_was_down_is_completed() {
+    let f = fixture();
+    let job_id = JobId::new();
+    let controller = assigned_controller(&job_id, test_spec(&f.repo_dir.to_string_lossy()));
+    let restarts = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&restarts);
+    let first = fast_agent(&f.work_dir, controller.clone(), sh("echo finished; exit 0"))
+        .with_restart_for_tests(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+    let (shutdown_tx, handle) = run_agent_with_shutdown(first);
+    let status = f
+        .work_dir
+        .parent()
+        .expect("a parent directory")
+        .join(format!(
+            "{}.harness-state",
+            f.work_dir.file_name().expect("a name").to_string_lossy()
+        ))
+        .join(format!("{}.status", job_id.as_str()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while restarts.load(Ordering::SeqCst) == 0 || !status.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the harness never finished");
+    let _ = shutdown_tx.send(());
+    handle.await.expect("join").expect("first agent failed");
+
+    let calls = run_job(
+        &controller,
+        fast_agent(&f.work_dir, controller.clone(), sh("exit 9")),
+        job_finished(f.work_dir.join(job_id.as_str())),
+    )
+    .await;
+
+    let done = completions(&calls);
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0].outcome, Outcome::Done, "{done:?}");
+    assert!(log_text(&calls).contains("finished"));
+}
+
+#[tokio::test]
 async fn stale_epoch_refuses_adoption_and_stops_the_harness() {
     let f = fixture();
     let job_id = JobId::new();

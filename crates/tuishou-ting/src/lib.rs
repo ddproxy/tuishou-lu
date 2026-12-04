@@ -41,8 +41,8 @@ use lu_staging::{
     ApplyError, ConflictPolicy, ExportedDiff, Source, StackPolicy, StageRequest, StagedDir, Staging,
 };
 use lu_supervise::{
-    harness_command, process_identity, stop_orphan, CommandSpec, HarnessCommandContext, Limits,
-    Outcome as SuperviseOutcome, Running, Supervisor,
+    exit_recorded, harness_command, process_identity, stop_orphan, CommandSpec,
+    HarnessCommandContext, Limits, Outcome as SuperviseOutcome, Running, Supervisor,
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -527,10 +527,11 @@ impl Agent {
                     .file_name()
                     .is_some_and(|name| name == job_id.as_str());
             let staged = in_work_dir && saved.cwd.join(".git").join("lu-staged").is_file();
-            let identity = saved
-                .identity
-                .clone()
-                .filter(|recorded| process_identity(saved.pid).as_ref() == Some(recorded));
+            // A harness that finished while the agent was down still has a result to report.
+            let finished = exit_recorded(&saved.log_file);
+            let identity = saved.identity.clone().filter(|recorded| {
+                finished || process_identity(saved.pid).as_ref() == Some(recorded)
+            });
             let current_process = saved.pid != 0 && saved.pid == saved.pgid;
             let Some(identity) = identity else {
                 self.refuse_adoption(&saved, "the recorded harness is gone or unproven");
@@ -562,8 +563,12 @@ impl Agent {
                     continue;
                 }
             }
-            let remaining =
+            let mut remaining =
                 Duration::from_secs(saved.spec.timeout_secs).saturating_sub(saved.elapsed());
+            if finished {
+                // Nothing is left to time out; this only bounds collecting the result.
+                remaining = remaining.max(STOP_GRACE);
+            }
             if remaining.is_zero() || adopted.is_some() {
                 self.refuse_adoption(&saved, "the recorded run has ended");
                 continue;

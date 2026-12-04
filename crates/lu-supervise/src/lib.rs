@@ -26,4 +26,6 @@ pub use command::CommandSpec;
 pub use harness::{harness_command, HarnessCommandContext, InvalidArgument, CONTEXT_WARNING};
 pub use limits::Limits;
 pub use output::{OutputChunk, Stream};
-pub use running::{process_alive, process_identity, stop_orphan, Outcome, Running, Supervisor};
+pub use running::{
+    exit_recorded, process_alive, process_identity, stop_orphan, Outcome, Running, Supervisor,
+};
