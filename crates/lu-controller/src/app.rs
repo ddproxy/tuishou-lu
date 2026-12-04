@@ -493,6 +493,8 @@ pub async fn run_background(state: Arc<AppState>, shutdown: impl Future<Output =
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut refresh_ticker = tokio::time::interval(Duration::from_secs(refresh_secs.max(1)));
     refresh_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // A fetch can hang for minutes, so the pass runs beside maintenance, one at a time.
+    let mut refresh: Option<tokio::task::JoinHandle<()>> = None;
     loop {
         // Re-arm from the boundary recorded by the last tick. A clock fault clears that value and
         // the next maintenance tick recomputes it from the corrected wall time.
@@ -513,7 +515,10 @@ pub async fn run_background(state: Arc<AppState>, shutdown: impl Future<Output =
                 maintenance_tick(&state).await;
             }
             _ = refresh_ticker.tick(), if refresh_enabled => {
-                refresh_mirrors(&state).await;
+                if refresh.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+                    let state = Arc::clone(&state);
+                    refresh = Some(tokio::spawn(async move { refresh_mirrors(&state).await }));
+                }
             }
         }
     }
@@ -701,5 +706,63 @@ mod tests {
         let error = recover_on_boot(&state).await.unwrap_err();
         assert!(error.contains("recovery unavailable"), "{error}");
         assert_eq!(state.recovered_on_boot(), 0);
+    }
+
+    #[tokio::test]
+    async fn maintenance_runs_while_a_mirror_refresh_hangs() {
+        let remote = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        remote.set_nonblocking(true).unwrap();
+        let url = format!("https://{}/hang.git", remote.local_addr().unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let config = format!(
+            "[controller]\nlisten=\"127.0.0.1:0\"\ndb={db:?}\nartifacts_dir={artifacts:?}\n\
+             mirror_refresh_interval=\"1s\"\nlease_secs=10\n[[controller.repos]]\nname=\"hang\"\nurl={url:?}\n",
+            db = tmp.path().join("lu.db"),
+            artifacts = tmp.path().join("artifacts"),
+        );
+        let config = lu_config::Config::parse(&config)
+            .unwrap()
+            .controller
+            .unwrap();
+        let store =
+            Arc::new(lu_store::sqlite::SqliteStore::open(tmp.path().join("lu.db")).unwrap());
+        let state = Arc::new(AppState::from_config(&config, store.clone()).unwrap());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let background = tokio::spawn(run_background(state, async move {
+            let _ = stopped.await;
+        }));
+
+        // Holding the connection open without answering keeps git, and so the pass, waiting.
+        let held = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok((socket, _)) = remote.accept() {
+                    return socket;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the refresh never reached the remote");
+        let spec: JobSpec = serde_json::from_value(serde_json::json!({
+            "source": {"repo": url, "ref": "main"}, "task": "t", "harness": "opencode"
+        }))
+        .unwrap();
+        let (job, _) = store.create_job(&spec, now()).unwrap();
+        let beat = serde_json::from_value(serde_json::json!({"node": "n", "harness": "idle"}));
+        store.heartbeat(&beat.unwrap(), now()).unwrap();
+        let node = NodeName::parse("n").unwrap();
+        store.next_assignment(&node, now(), 1).unwrap().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while store.get_job(&job.id).unwrap().state == lu_proto::JobState::Leased {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the expired lease was not recovered while the refresh hung");
+
+        let _ = stop.send(());
+        drop((held, remote));
+        background.await.unwrap();
     }
 }
