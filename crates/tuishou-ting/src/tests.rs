@@ -2003,6 +2003,39 @@ async fn job_log_offset_resumes_at_conflict_length() {
 }
 
 #[tokio::test]
+async fn harness_log_stays_owned_by_the_agent_with_another_harness_uid() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let f = fixture();
+    let job_id = JobId::new();
+    let log = f
+        .work_dir
+        .parent()
+        .unwrap()
+        .join(format!(
+            "{}.harness-state",
+            f.work_dir.file_name().unwrap().to_string_lossy()
+        ))
+        .join(format!("{}.log", job_id.as_str()));
+    let stat_log = log.clone();
+    let controller = assigned_controller(&job_id, test_spec(&f.repo_dir.to_string_lossy()));
+    let mut agent = fast_agent(&f.work_dir, controller.clone(), move |_| {
+        CommandSpec::new("stat").arg("-c").arg("%u").arg(&stat_log)
+    });
+    let probe = f.work_dir.join("owner-probe");
+    std::fs::write(&probe, b"").unwrap();
+    let agent_uid = std::fs::metadata(&probe).unwrap().uid();
+    let other_uid = agent_uid.wrapping_add(1);
+    agent.harness_owner = Some((other_uid, other_uid));
+    let calls = run_job(&controller, agent, has_complete).await;
+
+    let done = completions(&calls);
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0].outcome, Outcome::Done, "{done:?}");
+    assert_eq!(log_text(&calls).trim(), agent_uid.to_string());
+}
+
+#[tokio::test]
 async fn job_failed_exit_completes_execution_failure() {
     let f = fixture();
     let job_id = JobId::new();

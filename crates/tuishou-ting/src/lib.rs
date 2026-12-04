@@ -1386,9 +1386,6 @@ impl Agent {
 
         let log_file = self.state.log_path(&job_id);
         command = command.log_file(&log_file);
-        if let Some((uid, gid)) = self.harness_owner {
-            command = command.log_owner(uid, gid);
-        }
         let harness_started = Instant::now();
         let mut running = Supervisor::spawn(
             command,

@@ -29,8 +29,6 @@ pub struct CommandSpec {
     /// File that receives both output streams. `None` uses pipes. A file-backed
     /// run can be re-adopted after the supervisor goes away.
     pub log_file: Option<PathBuf>,
-    /// Owner of a new log file, for a harness that runs as another account.
-    pub log_owner: Option<(u32, u32)>,
 }
 
 impl CommandSpec {
@@ -43,7 +41,6 @@ impl CommandSpec {
             env: Vec::new(),
             stdin: None,
             log_file: None,
-            log_owner: None,
         }
     }
 
@@ -86,12 +83,6 @@ impl CommandSpec {
         self.log_file = Some(path.into());
         self
     }
-
-    /// Sets the owner of a newly created log file.
-    pub fn log_owner(mut self, uid: u32, gid: u32) -> Self {
-        self.log_owner = Some((uid, gid));
-        self
-    }
 }
 
 /// Opens a private log file and returns two handles for the child's output.
@@ -119,12 +110,7 @@ pub(crate) fn open_log(spec: &CommandSpec) -> io::Result<(Stdio, Stdio)> {
     let mut options = OpenOptions::new();
     options.create(true).append(true).write(true).mode(0o600);
     let file = options.open(path)?;
-    if let Some((uid, gid)) = spec.log_owner {
-        if let Err(error) = std::os::unix::fs::chown(path, Some(uid), Some(gid)) {
-            let _ = std::fs::remove_file(path);
-            return Err(error);
-        }
-    }
+    // Keep the log owned by the agent; the child writes through the inherited descriptor.
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok((Stdio::from(file.try_clone()?), Stdio::from(file)))
 }

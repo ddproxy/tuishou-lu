@@ -47,6 +47,8 @@ versioning.
 
 ### Fixed
 
+- The harness log stays owned by the agent when `harness_uid` is set.
+- Ordinary output containing "validation error" is no longer a provider failure.
 - Retrying a job with another job's idempotency key is refused.
 - Event ids are published in order, and a new subscriber receives each event once.
 - An agent adopts or signals a recorded harness only when its process identity matches.
