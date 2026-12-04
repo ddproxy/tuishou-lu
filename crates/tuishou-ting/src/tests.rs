@@ -1171,6 +1171,15 @@ fn builtin_provider_markers_detect_various_patterns() {
     assert!(!matches("normal output"));
 }
 
+#[test]
+fn ordinary_validation_output_is_not_a_provider_marker() {
+    let markers = test_profiles().remove("opencode").unwrap().provider_markers;
+    let matches = |text: &str| super::marker_matches(text, &markers);
+    assert!(!matches("1 validation error for Config"));
+    assert!(!matches("validation error: missing field `name`"));
+    assert!(matches("provider 400 validation error: bad model"));
+}
+
 // ---------------------------------------------------------------------------
 // Job-level tests. Each one scripts `poll` to assign one job, lets the job run
 // until the expected terminal state is recorded, then shuts the agent down.
