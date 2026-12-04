@@ -1814,6 +1814,20 @@ fn error_from_reply(reply: &HttpReply) -> ApiError {
                 .unwrap_or("scope")
                 .to_owned(),
         },
+        (_, Some("repo_sync_failed")) => {
+            let kind = value
+                .as_ref()
+                .and_then(|v| v.get("kind").and_then(Value::as_str))
+                .unwrap_or("unknown");
+            let message = value
+                .as_ref()
+                .and_then(|v| v.get("message").and_then(Value::as_str))
+                .unwrap_or("repository sync failed");
+            ApiError::Server {
+                status: reply.status.as_u16(),
+                message: format!("repository sync failed ({kind}): {message}"),
+            }
+        }
         (StatusCode::MOVED_PERMANENTLY, _)
         | (StatusCode::FOUND, _)
         | (StatusCode::SEE_OTHER, _)

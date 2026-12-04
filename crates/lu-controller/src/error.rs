@@ -18,6 +18,7 @@ pub enum ErrorCode {
     RateLimited,
     LimitExceeded,
     Unavailable,
+    RepoSyncFailed,
     Internal,
 }
 
@@ -37,6 +38,7 @@ impl ErrorCode {
             Self::RateLimited => "rate_limited",
             Self::LimitExceeded => "limit_exceeded",
             Self::Unavailable => "unavailable",
+            Self::RepoSyncFailed => "repo_sync_failed",
             Self::Internal => "internal",
         }
     }
@@ -56,6 +58,7 @@ impl ErrorCode {
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::LimitExceeded => StatusCode::TOO_MANY_REQUESTS,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::RepoSyncFailed => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -69,6 +72,8 @@ pub struct ApiError {
     pub retry_after_secs: Option<u64>,
     /// The configured limit name for a typed `limit_exceeded` response.
     pub limit: Option<String>,
+    /// Stable machine-readable detail for specific error classes.
+    pub kind: Option<String>,
     pub www_authenticate: bool,
 }
 
@@ -80,6 +85,7 @@ impl ApiError {
             log_length: None,
             retry_after_secs: None,
             limit: None,
+            kind: None,
             www_authenticate: false,
         }
     }
@@ -132,6 +138,11 @@ impl ApiError {
     pub fn unavailable(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::Unavailable, msg)
     }
+    pub fn repo_sync_failed(kind: impl Into<String>, message: impl Into<String>) -> Self {
+        let mut e = Self::new(ErrorCode::RepoSyncFailed, message);
+        e.kind = Some(kind.into());
+        e
+    }
     pub fn internal() -> Self {
         Self::new(ErrorCode::Internal, "internal error")
     }
@@ -150,6 +161,8 @@ struct ErrorBody<'a> {
     length: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
 }
 
 /// Returns a message safe to emit: control chars neutralized and bounded.
@@ -174,6 +187,7 @@ impl IntoResponse for ApiError {
             message: safe_message(&self.message),
             length: self.log_length,
             limit: self.limit,
+            kind: self.kind,
         };
         let json = serde_json::to_string(&body).unwrap_or_else(|_| {
             "{\"error\":\"internal\",\"message\":\"internal error\"}".to_owned()

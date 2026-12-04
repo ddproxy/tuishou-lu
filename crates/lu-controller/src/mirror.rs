@@ -177,28 +177,90 @@ fn valid_ref_name(name: &str) -> bool {
         .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
+/// Class of a mirror failure. Environment and configuration problems are surfaced to operators;
+/// genuine internal faults stay internal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorErrorKind {
+    /// Git could not be executed.
+    GitUnavailable,
+    /// A credential file could not be read or was invalid.
+    Credential,
+    /// The remote could not be reached or refused the fetch.
+    Remote,
+    /// The mirror directory or filesystem could not be used.
+    Filesystem,
+    /// The requested ref is unknown or not allowed.
+    UnknownRef,
+    /// An unexpected controller-side failure.
+    Internal,
+}
+
+impl MirrorErrorKind {
+    /// Stable wire code for operator-facing API errors.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GitUnavailable => "git_unavailable",
+            Self::Credential => "credential",
+            Self::Remote => "remote",
+            Self::Filesystem => "filesystem",
+            Self::UnknownRef => "unknown_ref",
+            Self::Internal => "internal",
+        }
+    }
+
+    /// Fixed text per class: raw causes can name controller paths, so they only reach the log.
+    fn summary(self) -> &'static str {
+        match self {
+            Self::GitUnavailable => "git fetch could not be run on the controller",
+            Self::Credential => "the repository credential was missing, unreadable or refused",
+            Self::Remote => "git fetch from the remote failed",
+            Self::Filesystem => "the controller could not use its mirror storage",
+            Self::UnknownRef => "unknown or disallowed ref",
+            Self::Internal => "internal error",
+        }
+    }
+}
+
 /// A sync error with any credential material already removed.
 #[derive(Debug)]
 pub struct MirrorError {
+    kind: MirrorErrorKind,
     message: String,
+    public_message: String,
 }
 
 impl MirrorError {
-    fn new(message: impl Into<String>) -> Self {
+    fn new(kind: MirrorErrorKind, message: impl Into<String>) -> Self {
         Self {
+            kind,
             message: message.into(),
+            public_message: kind.summary().to_owned(),
         }
     }
 
     /// `message` keeps its original text; `hint` is appended in parentheses when
     /// the cause is recognisable, and never contains credential material.
-    fn with_hint(message: impl Into<String>, hint: Option<&'static str>) -> Self {
-        let message = message.into();
-        let message = match hint {
-            Some(hint) => format!("{message} ({hint})"),
-            None => message,
-        };
-        Self { message }
+    fn with_hint(
+        kind: MirrorErrorKind,
+        message: impl Into<String>,
+        hint: Option<&'static str>,
+    ) -> Self {
+        let mut error = Self::new(kind, message);
+        if let Some(hint) = hint {
+            error.message = format!("{} ({hint})", error.message);
+            error.public_message = format!("{} ({hint})", error.public_message);
+        }
+        error
+    }
+
+    /// The class of this failure.
+    pub fn kind(&self) -> MirrorErrorKind {
+        self.kind
+    }
+
+    /// A message safe to return in an API response: no raw causes, paths or git output.
+    pub fn public_message(&self) -> &str {
+        &self.public_message
     }
 
     /// The ref was not a branch, tag or commit the mirror knows, or the allow-list excluded it.
@@ -211,8 +273,32 @@ impl MirrorError {
         if let Some(credential) = credential {
             self.message = credential.scrub(&self.message);
         }
+        self.message = redact_userinfo(&self.message);
         self
     }
+}
+
+/// Hides `user:password@` in any URL the text quotes.
+fn redact_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("://") {
+        let (before, after_scheme) = rest.split_at(pos + 3);
+        out.push_str(before);
+        let authority_end = after_scheme
+            .find(['/', ' ', '\t', '\n', '\r'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str("[redacted]@");
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after_scheme[authority_end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 impl fmt::Display for MirrorError {
@@ -242,6 +328,31 @@ fn hint_for(message: &str) -> Option<&'static str> {
         return Some("the service account needs a readable HOME");
     }
     None
+}
+
+/// Classifies git's own stderr. Only HTTPS and file remotes are allowed, so a bare
+/// "permission denied" is local storage, not authentication.
+fn mirror_fetch_kind(stderr: &str) -> MirrorErrorKind {
+    let lower = stderr.to_ascii_lowercase();
+    let any = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    if any(&[
+        "authentication failed",
+        "could not read username",
+        "could not read password",
+        "terminal prompts disabled",
+        "returned error: 401",
+        "returned error: 403",
+    ]) {
+        MirrorErrorKind::Credential
+    } else if any(&[
+        "permission denied",
+        "read-only file system",
+        "no space left on device",
+    ]) {
+        MirrorErrorKind::Filesystem
+    } else {
+        MirrorErrorKind::Remote
+    }
 }
 
 /// The result of one sync: the branch heads observed and when it finished.
@@ -411,7 +522,12 @@ impl Mirror {
     pub fn sync(&self, name: &str) -> Result<SyncResult, MirrorError> {
         let repo = self
             .repo(name)
-            .ok_or_else(|| MirrorError::new(format!("unknown repository {name}")))?
+            .ok_or_else(|| {
+                MirrorError::new(
+                    MirrorErrorKind::Internal,
+                    format!("unknown repository {name}"),
+                )
+            })?
             .clone();
         let _guard = self.lock_sync();
         self.sync_locked(&repo)
@@ -471,17 +587,22 @@ impl Mirror {
     /// payload text is never consulted. Refusing ambiguous or fork-only heads keeps a source-branch
     /// push inside the repository the job came from.
     pub fn source_branch(&self, name: &str, git_ref: &str) -> Result<String, MirrorError> {
-        let repo = self
-            .repo(name)
-            .ok_or_else(|| MirrorError::new(format!("unknown repository {name}")))?;
+        let repo = self.repo(name).ok_or_else(|| {
+            MirrorError::new(
+                MirrorErrorKind::Internal,
+                format!("unknown repository {name}"),
+            )
+        })?;
         let requested =
             parse_requested_ref(git_ref).ok_or_else(|| self.unknown_ref(repo, git_ref))?;
         let commit = self
             .resolve(name, git_ref)
             .ok_or_else(|| self.unknown_ref(repo, git_ref))?;
         let path = self.mirror_path(name);
-        let repository = Repository::open(&path).map_err(|e| MirrorError::new(e.to_string()))?;
-        let target = git2::Oid::from_str(&commit).map_err(|e| MirrorError::new(e.to_string()))?;
+        let repository = Repository::open(&path)
+            .map_err(|e| MirrorError::new(MirrorErrorKind::Filesystem, e.to_string()))?;
+        let target = git2::Oid::from_str(&commit)
+            .map_err(|e| MirrorError::new(MirrorErrorKind::Internal, e.to_string()))?;
         match requested {
             RequestedRef::BranchOrTag {
                 lookup,
@@ -499,7 +620,7 @@ impl Mirror {
             RequestedRef::Pull(_) => {
                 let matches: Vec<String> = repository
                     .branches(Some(git2::BranchType::Local))
-                    .map_err(|e| MirrorError::new(e.to_string()))?
+                    .map_err(|e| MirrorError::new(MirrorErrorKind::Filesystem, e.to_string()))?
                     .flatten()
                     .filter_map(|(branch, _)| {
                         let name = branch.name().ok().flatten()?.to_owned();
@@ -510,15 +631,18 @@ impl Mirror {
                 match matches.as_slice() {
                     [only] => Ok(only.clone()),
                     [] => Err(MirrorError::new(
+                        MirrorErrorKind::UnknownRef,
                         "the pull request head has no branch in the source repository".to_owned(),
                     )),
                     _ => Err(MirrorError::new(
+                        MirrorErrorKind::UnknownRef,
                         "the pull request head matches more than one branch in the source repository"
                             .to_owned(),
                     )),
                 }
             }
             RequestedRef::Commit(_) | RequestedRef::BranchOrTag { .. } => Err(MirrorError::new(
+                MirrorErrorKind::UnknownRef,
                 "the source ref must name a branch to push back to its source branch".to_owned(),
             )),
         }
@@ -529,7 +653,12 @@ impl Mirror {
     pub fn ensure_resolved(&self, name: &str, git_ref: &str) -> Result<String, MirrorError> {
         let repo = self
             .repo(name)
-            .ok_or_else(|| MirrorError::new(format!("unknown repository {name}")))?
+            .ok_or_else(|| {
+                MirrorError::new(
+                    MirrorErrorKind::Internal,
+                    format!("unknown repository {name}"),
+                )
+            })?
             .clone();
         let requested =
             parse_requested_ref(git_ref).ok_or_else(|| self.unknown_ref(&repo, git_ref))?;
@@ -574,8 +703,11 @@ impl Mirror {
     fn unknown_ref(&self, repo: &ControllerRepo, git_ref: &str) -> MirrorError {
         let shown: String = git_ref.chars().take(128).collect();
         let credential = self.credential_for(repo).ok().flatten();
-        MirrorError::new(format!("unknown ref {shown} in repository {}", repo.name))
-            .scrub(credential.as_ref())
+        MirrorError::new(
+            MirrorErrorKind::UnknownRef,
+            format!("unknown ref {shown} in repository {}", repo.name),
+        )
+        .scrub(credential.as_ref())
     }
 
     fn state(&self) -> MutexGuard<'_, HashMap<String, RepoState>> {
@@ -711,6 +843,7 @@ impl Mirror {
             )
         };
         Err(MirrorError::with_hint(
+            mirror_fetch_kind(&detail),
             format!("fetching mirror for {} failed: {base}", repo.name),
             hint_for(&base),
         )
@@ -723,10 +856,14 @@ impl Mirror {
         self.fetch_all(repo, &path)?;
         let bytes = tree_bytes(&path)?;
         if bytes > MAX_MIRROR_BYTES {
-            return Err(MirrorError::new(format!(
+            let message = format!(
                 "repository {} is larger than the {} byte mirror cap",
                 repo.name, MAX_MIRROR_BYTES
-            )));
+            );
+            let mut error = MirrorError::new(MirrorErrorKind::Filesystem, message.clone());
+            // Names only the repository and the limit.
+            error.public_message = message;
+            return Err(error);
         }
         let heads = branch_heads(&path, repo)?;
         let synced_at = now_unix();
@@ -778,10 +915,12 @@ fn init_mirror_dir(path: &Path, name: &str) -> Result<(), MirrorError> {
     match Repository::init_bare(path) {
         Ok(_) => {}
         Err(e) => {
+            let base = format!("creating mirror for {name} failed: {e}");
             return Err(MirrorError::with_hint(
-                format!("creating mirror for {name} failed: {e}"),
+                MirrorErrorKind::Filesystem,
+                base,
                 hint_for(&format!("cannot create mirror: {e}")),
-            ))
+            ));
         }
     }
     set_mode(path, 0o700);
@@ -892,7 +1031,7 @@ fn token_credential(entry: &MirrorCredential) -> Result<Credential, MirrorError>
         Path::new(&entry.token_file),
         MAX_CREDENTIAL_BYTES,
     )
-    .map_err(|e| MirrorError::new(e.to_string()))?;
+    .map_err(|e| MirrorError::new(MirrorErrorKind::Credential, e.to_string()))?;
     credential_from_line(
         &format!("mirror credential {}", entry.name),
         text.trim_end_matches(['\r', '\n']),
@@ -908,7 +1047,7 @@ fn credential(repo: &ControllerRepo) -> Result<Option<Credential>, MirrorError> 
         Path::new(file),
         MAX_CREDENTIAL_BYTES,
     )
-    .map_err(|e| MirrorError::new(e.to_string()))?;
+    .map_err(|e| MirrorError::new(MirrorErrorKind::Credential, e.to_string()))?;
     credential_from_line(
         &format!("repository {}", repo.name),
         text.trim_end_matches(['\r', '\n']),
@@ -918,7 +1057,10 @@ fn credential(repo: &ControllerRepo) -> Result<Option<Credential>, MirrorError> 
 
 fn credential_from_line(what: &str, line: &str) -> Result<Credential, MirrorError> {
     if line.is_empty() {
-        return Err(MirrorError::new(format!("{what} is empty")));
+        return Err(MirrorError::new(
+            MirrorErrorKind::Credential,
+            format!("{what} is empty"),
+        ));
     }
     let (username, password) = match line.split_once(':') {
         Some((user, pass)) => (user.to_owned(), pass.to_owned()),
@@ -938,8 +1080,12 @@ fn askpass(credential: &Credential, root: &Path) -> Result<Askpass, MirrorError>
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::create_dir(&dir)
-        .map_err(|e| MirrorError::new(format!("cannot create askpass directory: {e}")))?;
+    std::fs::create_dir(&dir).map_err(|e| {
+        MirrorError::new(
+            MirrorErrorKind::Filesystem,
+            format!("cannot create askpass directory: {e}"),
+        )
+    })?;
     set_mode(&dir, 0o700);
     let askpass = Askpass { dir };
     let script = askpass.dir.join("askpass");
@@ -962,11 +1108,18 @@ fn write_secret(path: &Path, bytes: &[u8]) -> Result<(), MirrorError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(path)
-        .map_err(|e| MirrorError::new(format!("cannot write askpass helper: {e}")))?;
-    file.write_all(bytes)
-        .map_err(|e| MirrorError::new(format!("cannot write askpass helper: {e}")))
+    let mut file = options.open(path).map_err(|e| {
+        MirrorError::new(
+            MirrorErrorKind::Filesystem,
+            format!("cannot write askpass helper: {e}"),
+        )
+    })?;
+    file.write_all(bytes).map_err(|e| {
+        MirrorError::new(
+            MirrorErrorKind::Filesystem,
+            format!("cannot write askpass helper: {e}"),
+        )
+    })
 }
 
 fn harden(cmd: &mut Command, repo: &ControllerRepo, askpass: Option<&Askpass>) {
@@ -1011,6 +1164,7 @@ fn harden(cmd: &mut Command, repo: &ControllerRepo, askpass: Option<&Askpass>) {
     }
 }
 
+#[derive(Debug)]
 struct FetchOutput {
     success: bool,
     status: String,
@@ -1020,7 +1174,7 @@ struct FetchOutput {
 fn run_with_timeout(cmd: &mut Command) -> Result<FetchOutput, MirrorError> {
     let mut child = cmd.spawn().map_err(|e| {
         let base = format!("cannot run git fetch: {e}");
-        MirrorError::with_hint(&base, hint_for(&base))
+        MirrorError::with_hint(MirrorErrorKind::GitUnavailable, &base, hint_for(&base))
     })?;
     let stderr = child.stderr.take();
     let reader = thread::spawn(move || {
@@ -1046,13 +1200,17 @@ fn run_with_timeout(cmd: &mut Command) -> Result<FetchOutput, MirrorError> {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
-                return Err(MirrorError::new(format!("cannot wait for git fetch: {e}")));
+                return Err(MirrorError::new(
+                    MirrorErrorKind::Internal,
+                    format!("cannot wait for git fetch: {e}"),
+                ));
             }
         }
     };
     let stderr = reader.join().unwrap_or_default();
     match status {
         None => Err(MirrorError::with_hint(
+            MirrorErrorKind::Remote,
             format!(
                 "git fetch timed out after {} seconds",
                 FETCH_TIMEOUT.as_secs()
@@ -1093,14 +1251,22 @@ fn branch_heads(
     path: &Path,
     repo: &ControllerRepo,
 ) -> Result<BTreeMap<String, String>, MirrorError> {
-    let repository =
-        Repository::open(path).map_err(|e| MirrorError::new(format!("cannot open mirror: {e}")))?;
+    let repository = Repository::open(path).map_err(|e| {
+        MirrorError::new(
+            MirrorErrorKind::Filesystem,
+            format!("cannot open mirror: {e}"),
+        )
+    })?;
     let mut heads = BTreeMap::new();
-    let branches = repository
-        .branches(Some(BranchType::Local))
-        .map_err(|e| MirrorError::new(format!("cannot list mirror branches: {e}")))?;
+    let branches = repository.branches(Some(BranchType::Local)).map_err(|e| {
+        MirrorError::new(
+            MirrorErrorKind::Filesystem,
+            format!("cannot list mirror branches: {e}"),
+        )
+    })?;
     for branch in branches {
-        let (branch, _) = branch.map_err(|e| MirrorError::new(format!("bad branch: {e}")))?;
+        let (branch, _) = branch
+            .map_err(|e| MirrorError::new(MirrorErrorKind::Internal, format!("bad branch: {e}")))?;
         let Some(name) = branch.name().ok().flatten().map(str::to_owned) else {
             continue;
         };
@@ -1119,12 +1285,25 @@ fn branch_heads(
 
 fn tree_bytes(path: &Path) -> Result<u64, MirrorError> {
     let mut total = 0u64;
-    let entries = std::fs::read_dir(path)
-        .map_err(|e| MirrorError::new(format!("cannot read mirror: {e}")))?;
+    let entries = std::fs::read_dir(path).map_err(|e| {
+        MirrorError::new(
+            MirrorErrorKind::Filesystem,
+            format!("cannot read mirror: {e}"),
+        )
+    })?;
     for entry in entries {
-        let entry = entry.map_err(|e| MirrorError::new(format!("cannot read mirror: {e}")))?;
-        let meta = std::fs::symlink_metadata(entry.path())
-            .map_err(|e| MirrorError::new(format!("cannot stat mirror: {e}")))?;
+        let entry = entry.map_err(|e| {
+            MirrorError::new(
+                MirrorErrorKind::Filesystem,
+                format!("cannot read mirror: {e}"),
+            )
+        })?;
+        let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| {
+            MirrorError::new(
+                MirrorErrorKind::Filesystem,
+                format!("cannot stat mirror: {e}"),
+            )
+        })?;
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -1658,5 +1837,144 @@ mod tests {
             };
             assert!(credential_matches(&entry, &repo), "{name}");
         }
+    }
+
+    #[test]
+    fn git_unavailable_error_has_stable_kind_and_no_raw_output() {
+        let mut cmd = std::process::Command::new("nonexistent-git-binary-for-lu-test");
+        cmd.arg("--version");
+        let err = run_with_timeout(&mut cmd).unwrap_err();
+        assert_eq!(err.kind(), MirrorErrorKind::GitUnavailable);
+        assert_eq!(err.kind().as_str(), "git_unavailable");
+        let public = err.public_message();
+        assert!(public.contains("git fetch"), "{public}");
+        assert!(
+            !public.contains("nonexistent-git-binary-for-lu-test"),
+            "{public}"
+        );
+    }
+
+    #[test]
+    fn mirror_fetch_kind_classifies_common_failures() {
+        assert_eq!(
+            mirror_fetch_kind(
+                "git fetch for x failed with exit status: 128: Authentication failed"
+            ),
+            MirrorErrorKind::Credential
+        );
+        assert_eq!(
+            mirror_fetch_kind(
+                "git fetch for x failed with exit status: 128: could not read Username"
+            ),
+            MirrorErrorKind::Credential
+        );
+        assert_eq!(
+            mirror_fetch_kind(
+                "git fetch for x failed with exit status: 128: terminal prompts disabled"
+            ),
+            MirrorErrorKind::Credential
+        );
+        assert_eq!(
+            mirror_fetch_kind(
+                "git fetch for x failed with exit status: 128: Could not resolve host"
+            ),
+            MirrorErrorKind::Remote
+        );
+    }
+
+    #[test]
+    fn credential_errors_are_typed_and_never_leak_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let credential_path = tmp.path().join("credential");
+        let secret = "super-secret-token";
+        std::fs::write(&credential_path, format!("{secret}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&credential_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        let mut config = repo_config(&format!("file://{}", tmp.path().join("missing").display()));
+        config.credential_file = Some(credential_path.display().to_string());
+        let (_dir, mirror) = mirror(vec![config]);
+        let err = mirror.sync("local").unwrap_err();
+        assert_eq!(err.kind(), MirrorErrorKind::Credential);
+        let rendered = err.to_string();
+        let public = err.public_message().to_owned();
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!public.contains(secret), "{public}");
+        assert!(!rendered.contains("user:super-secret-token"), "{rendered}");
+    }
+
+    #[test]
+    fn filesystem_errors_are_typed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (url, _, _) = local_repo(&tmp.path().join("upstream"));
+        let artifacts = tmp.path().join("artifacts");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        let mirror = Mirror::new(vec![repo_config(&url)], &artifacts).unwrap();
+        let mirrors_root = tmp.path().join("mirrors");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mirrors_root, std::fs::Permissions::from_mode(0o500))
+                .unwrap();
+        }
+        let err = mirror.sync("local").unwrap_err();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mirrors_root, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        assert_eq!(err.kind(), MirrorErrorKind::Filesystem);
+        let public = err.public_message();
+        assert!(!public.is_empty(), "{public}");
+    }
+
+    #[test]
+    fn remote_errors_are_typed_and_public_message_has_no_raw_git_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = format!("file://{}", tmp.path().join("missing.git").display());
+        let (_dir, mirror) = mirror(vec![repo_config(&missing)]);
+        let err = mirror.sync("local").unwrap_err();
+        assert_eq!(err.kind(), MirrorErrorKind::Remote);
+        let public = err.public_message();
+        assert!(!public.contains("fatal:"), "{public}");
+        assert!(!public.contains("exit status"), "{public}");
+    }
+
+    #[test]
+    fn userinfo_is_redacted() {
+        let text = redact_userinfo("fetching https://user:secret@example.net/repo.git failed");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(text.contains("[redacted]@example.net"), "{text}");
+    }
+
+    #[test]
+    fn public_message_never_names_a_controller_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("not-a-directory");
+        std::fs::write(&file, "x").unwrap();
+        let err = init_mirror_dir(&file.join("mirror.git"), "demo").unwrap_err();
+        assert_eq!(err.kind(), MirrorErrorKind::Filesystem);
+        let public = err.public_message();
+        assert!(
+            !public.contains(&tmp.path().display().to_string()),
+            "{public}"
+        );
+        assert!(err.to_string().contains("not-a-directory"), "{err}");
+    }
+
+    #[test]
+    fn local_permission_failures_are_not_credential_failures() {
+        assert_eq!(
+            mirror_fetch_kind("error: cannot open FETCH_HEAD: Permission denied"),
+            MirrorErrorKind::Filesystem
+        );
+        assert_eq!(
+            mirror_fetch_kind("fatal: The requested URL returned error: 403"),
+            MirrorErrorKind::Credential
+        );
     }
 }

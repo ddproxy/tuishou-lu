@@ -3861,7 +3861,10 @@ async fn a_sync_error_never_contains_the_credential() {
     let srv = start_server_with_repos(vec![repo]).await;
 
     let r = raw_request(srv.addr, &operator_post("/v1/repos/local/sync")).await;
-    assert_eq!(status(&r), 500, "{r}");
+    assert_eq!(status(&r), 503, "{r}");
+    let v: serde_json::Value = serde_json::from_str(body_str(&r)).unwrap();
+    assert_eq!(v["error"], "repo_sync_failed", "{r}");
+    assert!(v["kind"].is_string(), "{r}");
     assert!(!r.contains("super-secret-token"), "{r}");
     assert!(!r.contains("user:super-secret-token"), "{r}");
     let _ = srv.shutdown.send(());
@@ -4556,16 +4559,21 @@ async fn status_summarises_provider_states_across_online_nodes() {
 }
 
 #[tokio::test]
-async fn mirror_failures_return_a_generic_internal_error() {
+async fn mirror_failures_return_typed_sync_errors_and_do_not_leak_paths() {
     let tmp = tempfile::tempdir().unwrap();
     let missing = tmp.path().join("absent-repository");
     let url = format!("file://{}", missing.display());
     let srv = start_server_with_repos(vec![repo_entry(&url)]).await;
 
     let synced = raw_request(srv.addr, &operator_post("/v1/repos/local/sync")).await;
-    assert_eq!(status(&synced), 500, "{synced}");
-    assert!(body_str(&synced).contains("internal error"), "{synced}");
-    assert!(!body_str(&synced).contains("absent-repository"), "{synced}");
+    assert_eq!(status(&synced), 503, "{synced}");
+    let v: serde_json::Value = serde_json::from_str(body_str(&synced)).unwrap();
+    assert_eq!(v["error"], "repo_sync_failed", "{synced}");
+    assert!(
+        v["kind"] == "remote" || v["kind"] == "filesystem",
+        "{synced}"
+    );
+    assert!(!synced.contains("absent-repository"), "{synced}");
 
     let mut spec = sample_spec(None);
     spec.repo = url.clone();
@@ -6080,4 +6088,67 @@ async fn events_sse_resync_on_gap_and_node_events() {
     assert!(gap.contains("event: resync"), "{}", gap);
 
     srv.shutdown.send(()).ok();
+}
+
+#[tokio::test]
+async fn sync_remote_failure_returns_typed_repo_sync_error() {
+    let mut repo = repo_entry("http://127.0.0.1:9/no-such-repo.git");
+    repo.allow_file_urls = false;
+    let srv = start_server_with_repos(vec![repo]).await;
+
+    let r = raw_request(srv.addr, &operator_post("/v1/repos/local/sync")).await;
+    assert_eq!(status(&r), 503, "{r}");
+    let v: serde_json::Value = serde_json::from_str(body_str(&r)).unwrap();
+    assert_eq!(v["error"], "repo_sync_failed", "{r}");
+    assert_eq!(v["kind"], "remote", "{r}");
+    let message = v["message"].as_str().unwrap_or("");
+    assert!(!message.is_empty(), "{r}");
+    assert!(!message.contains("127.0.0.1"), "{r}");
+    assert!(!r.contains("user:"), "{r}");
+
+    let _ = srv.shutdown.send(());
+}
+
+#[tokio::test]
+async fn sync_credential_failure_returns_typed_repo_sync_error_without_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut repo = repo_entry(&format!("file://{}/missing", tmp.path().display()));
+    let credential = tmp.path().join("credential");
+    let secret = "super-secret-token";
+    std::fs::write(&credential, format!("user:{secret}\n")).unwrap();
+    std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o644)).unwrap();
+    repo.credential_file = Some(credential.display().to_string());
+    let srv = start_server_with_repos(vec![repo]).await;
+
+    let r = raw_request(srv.addr, &operator_post("/v1/repos/local/sync")).await;
+    assert_eq!(status(&r), 503, "{r}");
+    let v: serde_json::Value = serde_json::from_str(body_str(&r)).unwrap();
+    assert_eq!(v["error"], "repo_sync_failed", "{r}");
+    assert_eq!(v["kind"], "credential", "{r}");
+    assert!(!r.contains(secret), "{r}");
+    assert!(!r.contains("user:super-secret-token"), "{r}");
+
+    let _ = srv.shutdown.send(());
+}
+
+#[tokio::test]
+async fn sync_filesystem_failure_returns_typed_repo_sync_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let upstream = tmp.path().join("upstream");
+    let (url, _, _) = local_repo(&upstream);
+    let srv = start_server_with_repos(vec![repo_entry(&url)]).await;
+
+    let mirrors_root = srv._tmp.path().join("mirrors");
+    std::fs::set_permissions(&mirrors_root, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let r = raw_request(srv.addr, &operator_post("/v1/repos/local/sync")).await;
+
+    std::fs::set_permissions(&mirrors_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(status(&r), 503, "{r}");
+    let v: serde_json::Value = serde_json::from_str(body_str(&r)).unwrap();
+    assert_eq!(v["error"], "repo_sync_failed", "{r}");
+    assert_eq!(v["kind"], "filesystem", "{r}");
+
+    let _ = srv.shutdown.send(());
 }

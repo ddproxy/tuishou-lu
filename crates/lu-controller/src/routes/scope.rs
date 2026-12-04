@@ -533,6 +533,7 @@ fn result_label(code: ErrorCode) -> &'static str {
         ErrorCode::Forbidden => "forbidden",
         ErrorCode::RateLimited => "rate_limited",
         ErrorCode::Unavailable => "unavailable",
+        ErrorCode::RepoSyncFailed => "repo_sync_failed",
         ErrorCode::Internal => "internal",
     }
 }
@@ -747,6 +748,7 @@ fn limit_message(error: &ApiError) -> String {
         ErrorCode::TooLarge => "too large".to_owned(),
         ErrorCode::RateLimited => "rate limited".to_owned(),
         ErrorCode::Unavailable => "unavailable".to_owned(),
+        ErrorCode::RepoSyncFailed => "repository sync failed".to_owned(),
         ErrorCode::Internal => "internal error".to_owned(),
     }
 }

@@ -40,6 +40,7 @@ Read and clear cordons with `lu nodes --json` and `lu uncordon`; drains use `lu 
 | `401 unauthorized` | Token value, scope, hash | Missing, unknown and wrong-scope tokens all return `401`. Use an operator token for CLI/MCP and an agent token for agent routes. |
 | `403 forbidden` | Node binding | A valid agent token is bound to one node; another node's job or heartbeat is refused. |
 | `429 rate_limited` | `Retry-After`, source address and route | Ten failed token checks in 60 seconds block an address for the rest of the window. Separately, one mirror sync at a time and six per operator per minute, or four base packs at a time and thirty per agent per minute, return `429` when the slot or budget is exhausted. |
+| `503 repo_sync_failed` | `kind`, `message`, repo name, controller log | A mirror sync failed because of an environment or remote problem. The response `kind` is `git_unavailable`, `credential`, `remote` or `filesystem`; the message is short and never includes credential material, URLs with userinfo or raw git output. Check the controller log for the scrubbed detail. Genuine controller faults remain `500 internal`. |
 | TLS key refused | `[tls] key` | Regular file, owned by the controller user, mode `0600` or tighter, no symlink. |
 | `cannot listen …` | `[controller] listen` | Use a socket address such as `127.0.0.1:7600`; a non-loopback address needs `[tls]`. |
 | Database directory error | `[controller] db` parent | Create the parent directory and give the controller write access. |
