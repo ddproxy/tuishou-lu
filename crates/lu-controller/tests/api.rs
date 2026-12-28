@@ -4364,6 +4364,107 @@ async fn viewer_tokens_read_summaries_without_task_text_and_cannot_mutate() {
 }
 
 #[tokio::test]
+async fn viewer_limits_hold_for_every_accepted_header_spacing() {
+    let srv = start_server().await;
+    let body = serde_json::to_string(&sample_spec(Some("view-spacing"))).unwrap();
+    for (scheme, gap) in [
+        ("Bearer", " "),
+        ("Bearer", "\t"),
+        ("Bearer", "  "),
+        ("Bearer", " \t "),
+        ("bearer", "\t"),
+    ] {
+        let req = format!(
+            "POST /v1/jobs HTTP/1.1\r\nHost: t\r\nConnection: close\r\nAuthorization: {scheme}{gap}{VIEW_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let r = raw_request(srv.addr, &req).await;
+        assert_eq!(status(&r), 403, "{scheme}{gap:?}: {r}");
+    }
+    let _ = srv.shutdown.send(());
+}
+
+#[tokio::test]
+async fn restricted_tokens_cannot_widen_jobs_through_edit_or_approval() {
+    let srv = start_server().await;
+    let widen = r#"{"allow_spawn":true}"#;
+    let publish = r#"{"publish":{"allow_source_branch":true}}"#;
+    let harmless = r#"{"priority":7}"#;
+    let create = |key: &str, draft: bool, spawn: bool| {
+        let mut spec = sample_spec(Some(key));
+        spec.draft = draft;
+        spec.allow_spawn = spawn;
+        serde_json::to_string(&spec).unwrap()
+    };
+    let mut ids = Vec::new();
+    for body in [
+        create("edit-plain", false, false),
+        create("edit-wide", false, true),
+        create("draft-plain", true, false),
+        create("draft-wide", true, true),
+    ] {
+        let r = op_request(&srv, OP_TOKEN, "POST /v1/jobs", Some(&body)).await;
+        assert_eq!(status(&r), 201, "{r}");
+        let job: serde_json::Value = serde_json::from_str(body_str(&r)).unwrap();
+        ids.push(job["id"].as_str().unwrap().to_owned());
+    }
+    let (plain, wide, draft, wide_draft) = (&ids[0], &ids[1], &ids[2], &ids[3]);
+
+    let approve_edit = format!(r#"{{"edit":{widen}}}"#);
+    for (target, body, field) in [
+        (format!("POST /v1/jobs/{plain}/edit"), widen, "allow_spawn"),
+        (
+            format!("POST /v1/jobs/{plain}/edit"),
+            publish,
+            "publish.allow_source_branch",
+        ),
+        // Changing anything on a job that already holds a restricted field is refused too.
+        (
+            format!("POST /v1/jobs/{wide}/edit"),
+            r#"{"task":"other"}"#,
+            "allow_spawn",
+        ),
+        (
+            format!("POST /v1/drafts/{draft}/approve"),
+            approve_edit.as_str(),
+            "allow_spawn",
+        ),
+        (
+            format!("POST /v1/drafts/{wide_draft}/approve"),
+            "",
+            "allow_spawn",
+        ),
+    ] {
+        let r = op_request(&srv, RESTRICTED_TOKEN, &target, Some(body)).await;
+        assert_eq!(status(&r), 403, "{target}: {r}");
+        assert!(body_str(&r).contains(field), "{target}: {r}");
+    }
+
+    for (token, target, body) in [
+        (
+            RESTRICTED_TOKEN,
+            format!("POST /v1/jobs/{plain}/edit"),
+            harmless,
+        ),
+        (
+            RESTRICTED_TOKEN,
+            format!("POST /v1/drafts/{draft}/approve"),
+            r#"{"edit":{"priority":7}}"#,
+        ),
+        (OP_TOKEN, format!("POST /v1/jobs/{plain}/edit"), widen),
+        (
+            OP_TOKEN,
+            format!("POST /v1/drafts/{wide_draft}/approve"),
+            "",
+        ),
+    ] {
+        let r = op_request(&srv, token, &target, Some(body)).await;
+        assert_eq!(status(&r), 200, "{target}: {r}");
+    }
+    let _ = srv.shutdown.send(());
+}
+
+#[tokio::test]
 async fn restricted_tokens_cannot_widen_job_fields_and_expired_tokens_are_refused() {
     let srv = start_server().await;
     let mut spec = sample_spec(Some("restricted-ok"));

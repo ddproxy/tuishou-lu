@@ -542,6 +542,37 @@ fn restricted_field(spec: &JobSpec) -> Option<&'static str> {
     None
 }
 
+/// For a `restrict_fields` token, refuses a mutation whose resulting spec holds a restricted field
+/// and returns the version the check saw, so the write can be tied to it.
+async fn restricted_spec_version(
+    state: &Arc<AppState>,
+    operator: &str,
+    job_id: &JobId,
+    edit: Option<&JobEdit>,
+) -> Result<Option<i64>, ApiError> {
+    if !state.auth.restricts_fields(operator) {
+        return Ok(None);
+    }
+    let store = Arc::clone(&state.store);
+    let id = job_id.clone();
+    let rec = tokio::task::spawn_blocking(move || store.get_job(&id))
+        .await
+        .map_err(|_| ApiError::internal())?
+        .map_err(store_err)?;
+    let spec = match edit {
+        Some(edit) => edit
+            .apply(&rec.spec)
+            .map_err(|error| ApiError::unprocessable(error.to_string()))?,
+        None => rec.spec,
+    };
+    match restricted_field(&spec) {
+        Some(field) => Err(ApiError::forbidden(format!(
+            "this token may not set {field}"
+        ))),
+        None => Ok(Some(rec.version)),
+    }
+}
+
 /// The role an operator's token carries, as a fixed audit code.
 fn role_name(state: &AppState, operator: &str) -> &'static str {
     match state.auth.profile(operator).map(|p| p.role) {
@@ -1403,10 +1434,14 @@ pub async fn edit_job(
         Ok(e) => e,
         Err(e) => return with_version(ApiError::unprocessable(e.to_string()).into_response()),
     };
+    let expected = match restricted_spec_version(&state, &operator, &job_id, Some(&edit)).await {
+        Ok(version) => version,
+        Err(error) => return with_version(error.into_response()),
+    };
     let n = now();
     let res = tokio::task::spawn_blocking({
         let store = Arc::clone(&state.store);
-        move || store.edit_job(&job_id, &edit, n)
+        move || store.edit_job_if(&job_id, &edit, n, expected)
     })
     .await;
     match res {
@@ -1529,6 +1564,10 @@ pub async fn approve_draft(
         Ok(guard) => guard,
         Err(error) => return with_version(error.into_response()),
     };
+    let checked = match restricted_spec_version(&state, &operator, &job_id, edit.as_ref()).await {
+        Ok(version) => version,
+        Err(error) => return with_version(error.into_response()),
+    };
     let fingerprint = key_fingerprint(operation, &bytes);
     if let Some(idempotency_key) = &key {
         match claim_request_key(&state, &operator, idempotency_key, operation, &fingerprint).await {
@@ -1564,7 +1603,7 @@ pub async fn approve_draft(
     };
     let store = Arc::clone(&state.store);
     let id_for_write = job_id.clone();
-    let expected = guard.map(|g| g.version);
+    let expected = guard.map(|g| g.version).or(checked);
     let result = tokio::task::spawn_blocking(move || {
         store.approve_draft_if(&id_for_write, edit.as_ref(), target, now(), expected)
     })

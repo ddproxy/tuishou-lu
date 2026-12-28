@@ -2646,10 +2646,21 @@ impl Store for SqliteStore {
     }
 
     fn edit_job(&self, id: &JobId, edit: &JobEdit, now: Now) -> Result<JobRecord, StoreError> {
+        self.edit_job_if(id, edit, now, None)
+    }
+
+    fn edit_job_if(
+        &self,
+        id: &JobId,
+        edit: &JobEdit,
+        now: Now,
+        expected_version: Option<i64>,
+    ) -> Result<JobRecord, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| internal("mutex poisoned"))?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(internal)?;
+        check_expected_tx(&tx, id.as_str(), expected_version)?;
         let (mut rec, lease, recov) = get_job_tx(&tx, id.as_str())?;
         if !matches!(
             rec.state,
@@ -2793,7 +2804,7 @@ impl Store for SqliteStore {
             return Err(StoreError::Conflict { length: None });
         }
         let _rec = match edit {
-            Some(edit) => self.edit_job(id, edit, now)?,
+            Some(edit) => self.edit_job_if(id, edit, now, expected_version)?,
             None => rec,
         };
         self.approve_draft(id, target, now)
