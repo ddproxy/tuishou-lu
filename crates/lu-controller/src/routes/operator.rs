@@ -565,7 +565,12 @@ async fn restricted_spec_version(
     job_id: &JobId,
     edit: Option<&JobEdit>,
 ) -> Result<Option<i64>, ApiError> {
-    if !state.auth.restricts_fields(operator) {
+    if !state
+        .auth
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .restricts_fields(operator)
+    {
         return Ok(None);
     }
     let store = Arc::clone(&state.store);

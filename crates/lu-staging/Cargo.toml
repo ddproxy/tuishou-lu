@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-git2 = { version = "0.21", default-features = false }
+git2 = { version = "0.22", default-features = false }
 lu-proto = { path = "../lu-proto" }
 
 [lints]

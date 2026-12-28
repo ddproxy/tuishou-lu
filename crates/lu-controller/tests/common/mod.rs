@@ -6,7 +6,7 @@ use git2::{Repository, RepositoryInitOptions};
 pub fn init_main_repo(path: &Path) -> Repository {
     let mut opts = RepositoryInitOptions::new();
     // The host's `init.defaultBranch` must not decide which ref the tests resolve.
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     let repo = Repository::init_opts(path, &opts).unwrap();
     let mut config = repo.config().unwrap();
     config.set_str("user.name", "lu-test").unwrap();

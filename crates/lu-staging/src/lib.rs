@@ -1933,9 +1933,10 @@ fn worktree_diff_options() -> git2::DiffOptions {
         .recurse_untracked_dirs(true)
         .show_untracked_content(true)
         .show_binary(true)
-        .ignore_submodules(true)
-        .old_prefix("a")
-        .new_prefix("b");
+        .ignore_submodules(true);
+    opts.old_prefix("a")
+        .and_then(|o| o.new_prefix("b"))
+        .expect("static prefixes hold no NUL");
     opts
 }
 
