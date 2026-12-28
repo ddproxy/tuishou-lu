@@ -57,7 +57,8 @@ schedule = true                    # allow POST /v1/schedule/reload
   routes and every mutation return `403`.
 - `expires_at` makes the token fail exactly like an unknown one (`401`) once the time passes. Lu
   does not reload tokens at runtime, so rotate by editing the file and restarting the controller.
-- `restrict_fields` makes job creation refuse `allow_spawn`, `spawn_inherit`, `spawn_repos`,
+- `restrict_fields` refuses to create, retry, edit or approve a job whose resulting spec holds
+  `allow_spawn`, `spawn_inherit`, `spawn_repos`,
   `stack_union_paths`, `stack_base_paths`, `publish.allow_source_branch` and
   `publish.target = "source_branch"` with `403`.
 - `schedule` allows `POST /v1/schedule/reload`. Read-only schedule routes need no extra permission,
