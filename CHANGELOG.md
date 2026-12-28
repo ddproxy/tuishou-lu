@@ -85,6 +85,11 @@ versioning.
 
 - One parser reads the `Authorization` header for every route.
 - `restrict_fields` applies to job edits and draft approvals, and checks the resulting job.
+- Update `serde_json` to 1.0.157 for published advisories.
+
+### Fixed
+
+- `lu mcp` no longer loops forever when capping a large result leaves under 64 bytes for a string.
 
 ## [0.8.0]
 
