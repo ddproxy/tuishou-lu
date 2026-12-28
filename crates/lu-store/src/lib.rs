@@ -684,6 +684,22 @@ pub trait Store: Send + Sync + 'static {
     /// number at most 16 and must not form a cycle. The job moves between `blocked` and `queued`
     /// as its dependencies change.
     fn edit_job(&self, id: &JobId, edit: &JobEdit, now: Now) -> Result<JobRecord, StoreError>;
+    /// Like [`Store::edit_job`], refused with `Precondition` unless the job still has
+    /// `expected_version`. The default implementation has a check-then-write race.
+    fn edit_job_if(
+        &self,
+        id: &JobId,
+        edit: &JobEdit,
+        now: Now,
+        expected_version: Option<i64>,
+    ) -> Result<JobRecord, StoreError> {
+        if let Some(expected) = expected_version {
+            if self.get_job(id)?.version != expected {
+                return Err(StoreError::Precondition);
+            }
+        }
+        self.edit_job(id, edit, now)
+    }
 
     /// Drafts, oldest first.
     fn list_drafts(&self, limit: usize) -> Result<Vec<JobRecord>, StoreError> {

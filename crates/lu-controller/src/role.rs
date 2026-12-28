@@ -57,8 +57,7 @@ pub fn strip_hidden(value: &mut Value) {
 
 fn bearer(req: &Request<Body>) -> Option<&str> {
     let value = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, token) = value.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+    lu_auth::bearer_token(value)
 }
 
 pub async fn role_guard(
