@@ -98,9 +98,10 @@ fn cap_string(text: &str, budget: usize) -> (String, bool) {
         end -= 1;
     }
     let mut shortened = text[..end].to_owned();
-    while json_len(&Value::String(shortened.clone())) > budget.saturating_sub(64) {
-        shortened.pop();
-    }
+    // An empty string still encodes as two bytes, so a small budget ends when nothing is left.
+    while json_len(&Value::String(shortened.clone())) > budget.saturating_sub(64)
+        && shortened.pop().is_some()
+    {}
     (shortened, true)
 }
 
@@ -178,4 +179,44 @@ pub(super) fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// Capping that never returns must fail the test rather than hang the run.
+    fn within<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || done.send(work()));
+        result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("capping returns")
+    }
+
+    #[test]
+    fn budgets_too_small_for_any_text_still_return() {
+        for budget in 0..80 {
+            let (text, cut) = within(move || cap_string(&"x".repeat(200), budget));
+            assert!(cut);
+            assert!(text.len() <= budget);
+        }
+    }
+
+    #[test]
+    fn an_oversized_job_list_is_cut_to_the_budget() {
+        // Row sizes are swept so the space left for the last row passes through every small value.
+        for summary in 0..200 {
+            let rows: Vec<Value> = (0..40)
+                .map(|n| json!({"id": n, "title": "t".repeat(300), "summary": "s".repeat(summary)}))
+                .collect();
+            let (value, cut) = within(move || cap_value(json!({ "jobs": rows }), PART_BUDGET));
+            assert!(cut);
+            assert!(json_len(&value) <= PART_BUDGET + 64);
+        }
+    }
 }
