@@ -11,7 +11,7 @@ publish.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 libc.workspace = true
-git2 = { version = "0.21", default-features = false }
+git2 = { version = "0.22", default-features = false }
 lu-auth = { path = "../lu-auth" }
 lu-audit = { path = "../lu-audit" }
 lu-config = { path = "../lu-config" }

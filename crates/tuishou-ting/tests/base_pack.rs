@@ -157,7 +157,7 @@ async fn staging_from_a_pack_needs_no_git_binary() {
     std::fs::write(source.join("nested/data.bin"), [0u8, 1, 2, 255]).unwrap();
     let mut opts = git2::RepositoryInitOptions::new();
     // Pin the branch so the pack's ref does not depend on the host's default branch name.
-    opts.initial_head("main");
+    opts.initial_head("main").unwrap();
     let repo = Repository::init_opts(&source, &opts).unwrap();
     let mut config = repo.config().unwrap();
     config.set_str("user.name", "tester").unwrap();

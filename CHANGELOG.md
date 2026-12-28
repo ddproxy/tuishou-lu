@@ -11,7 +11,7 @@ versioning.
 
 - One parser reads the `Authorization` header for every route.
 - `restrict_fields` applies to job edits and draft approvals, and checks the resulting job.
-- Update `serde_json` to 1.0.157 for published advisories.
+- Update `serde_json` to 1.0.157 and `git2` to 0.22 for published advisories.
 
 ### Fixed
 

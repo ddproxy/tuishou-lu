@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-git2 = { version = "0.21", default-features = false }
+git2 = { version = "0.22", default-features = false }
 lu-client = { path = "../lu-client" }
 lu-config = { path = "../lu-config" }
 lu-proto = { path = "../lu-proto" }
@@ -21,7 +21,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 tracing.workspace = true
 
 [dev-dependencies]
-git2 = { version = "0.21", default-features = false }
+git2 = { version = "0.22", default-features = false }
 tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
 tempfile = "3"
 lu-proto = { path = "../lu-proto" }

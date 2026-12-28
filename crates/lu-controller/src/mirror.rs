@@ -447,7 +447,7 @@ impl Mirror {
                     .map_err(|e| MirrorError::new(e.to_string()))?
                     .flatten()
                     .filter_map(|(branch, _)| {
-                        let name = branch.name().ok().flatten()?.to_owned();
+                        let name = branch.name().ok()?.to_owned();
                         (branch.get().peel_to_commit().map(|c| c.id()).ok()? == target)
                             .then_some(name)
                     })
@@ -1038,7 +1038,7 @@ fn branch_heads(
         .map_err(|e| MirrorError::new(format!("cannot list mirror branches: {e}")))?;
     for branch in branches {
         let (branch, _) = branch.map_err(|e| MirrorError::new(format!("bad branch: {e}")))?;
-        let Some(name) = branch.name().ok().flatten().map(str::to_owned) else {
+        let Some(name) = branch.name().ok().map(str::to_owned) else {
             continue;
         };
         if !ref_allowed(repo, &name) {
