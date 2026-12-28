@@ -67,9 +67,9 @@ migrations only move forward.
 Worked example:
 
 ```sh
-sha256sum -c lu-v0.8.0-x86_64-unknown-linux-musl.tar.gz.sha256
-tar -xzf lu-v0.8.0-x86_64-unknown-linux-musl.tar.gz
-cd lu-v0.8.0-x86_64-unknown-linux-musl
+sha256sum -c lu-v0.8.1-x86_64-unknown-linux-musl.tar.gz.sha256
+tar -xzf lu-v0.8.1-x86_64-unknown-linux-musl.tar.gz
+cd lu-v0.8.1-x86_64-unknown-linux-musl
 ./lu --version
 ./ting --version
 install -m 0755 lu /usr/local/bin/lu

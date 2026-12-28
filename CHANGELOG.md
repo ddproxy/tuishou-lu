@@ -79,6 +79,13 @@ versioning.
 - MCP write tools accept the remaining `lu submit` spec fields and derive their schemas from one table.
 - Mirror sync failures return `503 repo_sync_failed` with a stable `kind` and a short message; genuine internal faults remain `500 internal`.
 
+## [0.8.1]
+
+### Changed
+
+- One parser reads the `Authorization` header for every route.
+- `restrict_fields` applies to job edits and draft approvals, and checks the resulting job.
+
 ## [0.8.0]
 
 ### Changed
